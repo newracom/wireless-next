@@ -15,12 +15,9 @@
 struct nrc_spi_device_info;
 struct nrc_hif_ops;
 
-/* SPI device registration functions - exported via EXPORT_SYMBOL */
-struct nrc_spi_device_info *nrc_spi_get_device_info(void);
-bool nrc_spi_is_device_available(void);
-
 /* Register/Unregister SPI device for HAL layer */
-int nrc_spi_register_device(struct spi_device *spi, void *priv, struct nrc_hif_ops *ops);
+int nrc_spi_register_device(struct spi_device *spi, void *priv,
+			    struct nrc_hif_ops *ops, struct dentry *debugfs);
 void nrc_spi_unregister_device(struct spi_device *spi);
 
 #endif /* _NRC_SPI_DEVICE_H */

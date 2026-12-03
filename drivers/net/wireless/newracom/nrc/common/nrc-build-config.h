@@ -2,114 +2,112 @@
 /*
  * Copyright (c) 2016-2024 Newracom, Inc.
  *
- * NRC Build Configuration - build-time feature switches
- *
- * The driver targets Linux 6.8 only; there is no kernel-version
- * compatibility layer.
+ * Build configuration shared by all layers: kernel version compatibility.
+ * The NRC_* names below follow the kernel built against and are not
+ * Kconfig options; Kconfig options are the CONFIG_NRC7394_* symbols.
  */
 
 #ifndef _NRC_BUILD_CONFIG_H_
 #define _NRC_BUILD_CONFIG_H_
 
-#define NRC_SW_ID 1
-
-#define NRC_BUILD_USE_HWSCAN
-/* #define CONFIG_NRC_HIF_PRINT_BEACON */
-/* #define CONFIG_NRC_HIF_PRINT_RX_AUTH */
-/* #define CONFIG_NRC_HIF_PRINT_TX_MGMT */
-/* #define CONFIG_NRC_HIF_DUMP_S1G_RXINFO */
-
-/*#define NRC_TEST_SUPPRESS_STA_KEEEP_ALIVE*/
-
-/*#define CONFIG_SPI_HALF_DUPLEX*/
+#include <linux/version.h>
+#include <linux/timer.h>
 
 /*
- * README This is a temporary feature.
- * Use only 11n certification
+ * Kernel 6.0+ API changes
+ * refer https://lore.kernel.org/all/20220713114425.fa593e78de9a.I67a99fcbfcac0cefb4dcbb85e8b7d719b16d8a7c@changeid/
  */
-/* #define CONFIG_TRX_BACKOFF */
+#if KERNEL_VERSION(6, 0, 0) <= LINUX_VERSION_CODE
+#define NRC_USE_VIF_CFG
+#define NRC_USE_LINK_ID
+#endif
 
-/*
- * To change the transmission order of txq in the nrc driver.
- */
-#define CONFIG_TXQ_ORDER_CHANGE_NRC_DRV
-
-/*
- * To change the non-QoS data frame to QoS data frame on the nrc driver.
- */
-#define CONFIG_CONVERT_NON_QOSDATA
-
-/*
- * README This is a temporary feature.
- * Use S1G channel on host
- */
-/* #define CONFIG_S1G_CHANNEL */
-
-#ifdef CONFIG_S1G_CHANNEL
-/* #define S1G_INCLUDE_4M_OP_2M_TX */
+#if KERNEL_VERSION(5, 19, 2) <= LINUX_VERSION_CODE
+#define NRC_USE_BSS_CHAN_CONF
 #endif
 
 /*
- * To improve mesh routing at low RSSI.
+ * Kernel 6.17+ API changes: ieee80211_ops config(), set_rts_threshold() and
+ * set_frag_threshold() take an additional radio_idx argument.
  */
-#define CONFIG_SUPPORT_MESH_ROUTING
+#if KERNEL_VERSION(6, 17, 0) <= LINUX_VERSION_CODE
+#define NRC_USE_RADIO_IDX
+#endif
 
-/* Cipher suites handled by software encryption */
-#define CONFIG_SUPPORT_CCMP_256
-#define CONFIG_SUPPORT_GCMP /* GCMP and GCMP-256 */
-#define CONFIG_SUPPORT_GMAC /* GMAC and GMAC-256 */
+#if KERNEL_VERSION(5, 19, 0) <= LINUX_VERSION_CODE
+#define NRC_SUPPORT_LINK_STA
+#endif
 
-/* Driver features */
-#define CONFIG_USE_MONITOR_VIF
-#define CONFIG_SUPPORT_PS
-#define CONFIG_SUPPORT_P2P
-#define CONFIG_SUPPORT_BD
-#define CONFIG_SUPPORT_LEGACY_ACK
-#define CONFIG_SUPPORT_BEACON_BYPASS
-#define CONFIG_SUPPORT_AUTH_CONTROL
-
-//#define CONFIG_SUPPORT_IBSS
-
-/* uncomment define below to set tx power via iw or iwconfig */
-/* #define CONFIG_SUPPORT_IW_IWCONFIG_TXPWR */
-
-/* Describe the SPI device in the device tree (nrc-cspi@0). */
-#define CONFIG_SPI_USE_DT
-
-/* Without DT the driver creates the SPI device itself from the spi_bus_num
- * and spi_cs_num module parameters, using a driver-local replacement for the
- * removed spi_busnum_to_master().
- */
-#if !defined(CONFIG_SPI_USE_DT)
-#define CONFIG_SPI_USE_FUNC
+#if KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE
+#define NRC_SUPPORT_AMPDU_TX_DELAY_ADDBA
 #endif
 
 /*
-this feature is disabled
-#define CONFIG_USE_KERNEL_S1G_TWT
-// To use this feature, some S1G capabilities patch is needed,
-*/
-
-/* Software-level recovery: error counting, time window, auto-restart */
-#define CONFIG_SUPPORT_RECOVERY
-
-#define CONFIG_QOS_NULL_OFFLOAD
-
-/* If this configuration is enabled,
-   the function to wake up the target will be delayed
-   from the start of sleep up to TARGET_MAX_TIME_TO_FALL_ASLEEP. */
-#define CONFIG_DELAY_WAKE_TARGET
-
-/* When CONFIG_FW_LOAD_ONCE is defined,
- * the firmware update function will only execute once during the driver's runtime.
- * Subsequent calls to the function will be ignored.
+ * 5.16 removed spi_busnum_to_master(): from 5.16 the SPI device comes from
+ * the DT; older kernels let the driver create it with spi_new_device().
  */
-//#define CONFIG_FW_LOAD_ONCE
+#if KERNEL_VERSION(5, 16, 0) <= LINUX_VERSION_CODE
+#define NRC_SPI_USE_DT
+#endif
 
-/* When CONFIG_BD_LOAD_ONCE is defined,
- * the BD update function will only execute once during the driver's runtime.
- * Subsequent calls to the function will be ignored.
+#if KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE
+#define NRC_SUPPORT_SPLIT_OPS_NETLINK
+#endif
+
+/*
+ * Kernel API compatibility for the supported kernels (5.10 and later).
+ *
+ * The legacy timer helpers were renamed upstream and the old names removed:
+ *   6.15: del_timer() / del_timer_sync() -> timer_delete() / timer_delete_sync()
+ *   6.16: try_to_del_timer_sync()        -> timer_delete_sync_try()
+ *   6.16: from_timer()                   -> timer_container_of()
+ * The macros map the old spelling onto the new one; every definition is
+ * guarded so a kernel that still provides the old name is left untouched.
  */
-//#define CONFIG_BD_LOAD_ONCE
+#if KERNEL_VERSION(6, 15, 0) <= LINUX_VERSION_CODE
+#ifndef del_timer
+#define del_timer(t)			timer_delete(t)
+#endif
+#ifndef del_timer_sync
+#define del_timer_sync(t)		timer_delete_sync(t)
+#endif
+#endif /* >= 6.15 */
+
+#if KERNEL_VERSION(6, 16, 0) <= LINUX_VERSION_CODE
+#ifndef try_to_del_timer_sync
+#define try_to_del_timer_sync(t)	timer_delete_sync_try(t)
+#endif
+#ifndef from_timer
+#define from_timer(var, callback_timer, timer_fieldname) \
+	timer_container_of(var, callback_timer, timer_fieldname)
+#endif
+#endif /* >= 6.16 */
+
+/*
+ * Chip select of an SPI device: 6.3 added spi_get_chipselect() and later
+ * kernels turned spi->chip_select into an array, so the field is read
+ * directly only before 6.3. A driver-own name keeps a stable kernel that
+ * backports spi_get_chipselect() building.
+ */
+#if KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE
+#define NRC_SPI_CS(spi)		spi_get_chipselect(spi, 0)
+#else
+#define NRC_SPI_CS(spi)		((spi)->chip_select)
+#endif
+
+/*
+ * Generic netlink operation policy. From 6.1 each operation names its
+ * attribute policy; before 6.1 the operations rely on the family policy
+ * and skip strict validation.
+ */
+#if KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE
+#define NRC_GENL_OP_POLICY(p)		.policy = (p)
+#define NRC_GENL_OP_POLICY_NOSTRICT(p)	.policy = (p), \
+	.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP
+#else
+#define NRC_GENL_OP_POLICY(p) \
+	.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP
+#define NRC_GENL_OP_POLICY_NOSTRICT(p)	NRC_GENL_OP_POLICY(p)
+#endif
 
 #endif

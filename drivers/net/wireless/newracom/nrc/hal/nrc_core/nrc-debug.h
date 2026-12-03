@@ -32,7 +32,7 @@
 
 
 /* HAL Core debug macros:
- * Module identity is provided by the kernel device prefix (e.g., "nrc-hal core:")
+ * Messages carry the SPI device prefix; ERR/WARN add function:line.
  * Use generic INFO/WARN/ERR from nrc-debug-common.h directly.
  * Category macros (INFO_HIF, ERR_WIM, etc.) are available for subsystem context.
  */
@@ -42,7 +42,7 @@ struct nrc_debug;
 
 /* Core Debugfs Functions
  *
- * Core module provides centralized debugfs at /sys/kernel/debug/nrc_core/
+ * Core module provides centralized debugfs at nrc/<dev>/core/
  * with the following entries (shared by all frontends):
  *
  * Common entries:
@@ -64,13 +64,18 @@ void nrc_debug_free(struct nrc_debug *debug);
 /* WIM Debug Functions */
 const char *nrc_wim_cmd_str(int cmd);
 const char *nrc_wim_event_str(int event);
-const char *nrc_wim_subtype_str(u8 subtype);
 void nrc_dump_wim(struct sk_buff *skb);
 
-/* HAL Debug Functions */
-void nrc_hal_debug_send(struct sk_buff *skb);
-
-/* Dump Functions */
-void nrc_dump_store(char *src, int len);
+/* Inputs the HAL dropped or rejected, per reason (debugfs core/rx_drops).
+ * Module-global: counts across all devices and persists until module unload. */
+struct nrc_hal_drop_stats {
+	atomic_t wim_trunc;	/* WIM message shorter than struct wim */
+	atomic_t credit_short;	/* credit report shorter than its body */
+	atomic_t wim_tlv_drop;	/* FW response rejected (TLV or length) */
+	atomic_t fw_ready_bad;	/* FW READY event rejected */
+	atomic_t bd_bad;	/* board data rejected */
+};
+extern struct nrc_hal_drop_stats nrc_hal_drops;
+#define NRC_HAL_DROP_INC(f) atomic_inc(&nrc_hal_drops.f)
 
 #endif /* _NRC_DEBUG_H_ */

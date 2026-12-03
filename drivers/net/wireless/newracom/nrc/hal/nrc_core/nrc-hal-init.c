@@ -10,10 +10,10 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
-#include <linux/mod_devicetable.h>
-#include <linux/platform_device.h>
 
 /* Common directory headers - Interfaces */
+#include "nrc-build-config.h"
+#include "nrc-layers.h"
 #include "nrc-backend-hif-interface.h"
 #include "nrc-hal-core-callback.h"
 #include "nrc-hal-core-interface.h"
@@ -22,51 +22,174 @@
 /* Local module headers */
 #include "nrc-hal-ops-impl.h"
 #include "hif.h"
+#include "nrc-bd.h"
 #include "nrc-init.h"
 #include "nrc-debug.h"
 #include "nrc-ps.h"
+#include "nrc-recovery.h"
 
 /* Global HAL operations */
-struct nrc_hal_ops *g_hal_ops = NULL;
-DEFINE_MUTEX(hal_ops_mutex);
+struct nrc_hal_ops *nrc_g_hal_ops;
+/* Protects nrc_g_hal_ops */
+DEFINE_MUTEX(nrc_hal_ops_mutex);
 
 /* Global network device (set by WLAN layer) */
-struct nrc *g_nw_from_wlan = NULL;
-DEFINE_MUTEX(nw_mutex);
+struct nrc *nrc_g_nw_from_wlan;
+/* Protects nrc_g_nw_from_wlan */
+DEFINE_MUTEX(nrc_nw_mutex);
 
-/* Platform device for HAL */
-struct platform_device *nrc_hal_device = NULL;
+/* The attached HIF device; one device only */
+struct nrc_hif_device *nrc_hal_hdev;
+
+/*
+ * Under nrc_hal_fe_mutex: the registered frontends (driver-level) and the
+ * device they attach to, set while the HAL is attached and not detaching.
+ * Which frontends are attached is kept per device (hdev->fe_attached).
+ */
+static const struct nrc_hal_frontend_ops *nrc_hal_fe_ops[NRC_FRONTEND_MAX];
+static struct nrc_hif_device *nrc_hal_fe_hdev;
+static DEFINE_MUTEX(nrc_hal_fe_mutex);
+static const char *const nrc_hal_fe_name[NRC_FRONTEND_MAX] = {
+	[NRC_FRONTEND_WLAN] = "WLAN",
+	[NRC_FRONTEND_MCP] = "MCP",
+};
+
+/*
+ * With no frontend left, drop what the last one chose: its file names and the
+ * board data loaded from its bd_name, so the next frontend loads its own.
+ * hdev->frontend_count (nrc_hal_core_nw_cleanup) counts the same frontends to
+ * stop the HW: keep both in step.
+ */
+static void nrc_hal_fe_forget(struct nrc_hif_device *hdev)
+{
+	if (hdev->fe_attached)
+		return;
+	nrc_params_clear_names(hdev->params);
+	nrc_bd_free(hdev);
+}
+
+/* Attach a registered frontend to the device once the HAL is attached */
+static int nrc_hal_fe_attach(struct nrc_hif_device *hdev,
+			     enum nrc_frontend_type type)
+{
+	int ret;
+
+	lockdep_assert_held(&nrc_hal_fe_mutex);
+
+	if (!hdev || !nrc_hal_fe_ops[type] || test_bit(type, &hdev->fe_attached))
+		return 0;
+
+	ret = nrc_hal_fe_ops[type]->attach(hdev);
+	if (ret) {
+		ERR_HIF("%s attach failed: ret=%d, reload it to retry",
+			nrc_hal_fe_name[type], ret);
+		/* What it set (e.g. fw_name) must not outlive it */
+		nrc_hal_fe_forget(hdev);
+		return ret;
+	}
+	__set_bit(type, &hdev->fe_attached);
+	return 0;
+}
+
+static void nrc_hal_fe_detach(struct nrc_hif_device *hdev,
+			      enum nrc_frontend_type type)
+{
+	lockdep_assert_held(&nrc_hal_fe_mutex);
+
+	if (!test_bit(type, &hdev->fe_attached))
+		return;
+
+	nrc_hal_fe_ops[type]->detach(hdev);
+	__clear_bit(type, &hdev->fe_attached);
+	nrc_hal_fe_forget(hdev);
+}
 
 /**
+ * nrc_hal_register_frontend - Register a frontend with the HAL
+ * @type: which frontend
+ * @ops: attach and detach callbacks
+ *
+ * Attaches right away when the HAL is attached, otherwise when it is.
+ *
+ * Returns: 0 on success, negative error code on failure
+ */
+int nrc_hal_register_frontend(enum nrc_frontend_type type,
+			      const struct nrc_hal_frontend_ops *ops)
+{
+	int ret;
+
+	if (type >= NRC_FRONTEND_MAX || !ops || !ops->attach || !ops->detach)
+		return -EINVAL;
+
+	mutex_lock(&nrc_hal_fe_mutex);
+
+	if (nrc_hal_fe_ops[type]) {
+		mutex_unlock(&nrc_hal_fe_mutex);
+		return -EBUSY;
+	}
+
+	nrc_hal_fe_ops[type] = ops;
+	ret = nrc_hal_fe_attach(nrc_hal_fe_hdev, type);
+	if (ret)
+		nrc_hal_fe_ops[type] = NULL;
+
+	mutex_unlock(&nrc_hal_fe_mutex);
+
+	return ret;
+}
+EXPORT_SYMBOL(nrc_hal_register_frontend);
+
+/**
+ * nrc_hal_unregister_frontend - Unregister a frontend, detaching it if attached
+ * @type: which frontend
+ * @ops: the callbacks passed to nrc_hal_register_frontend()
+ */
+void nrc_hal_unregister_frontend(enum nrc_frontend_type type,
+				 const struct nrc_hal_frontend_ops *ops)
+{
+	if (type >= NRC_FRONTEND_MAX)
+		return;
+
+	mutex_lock(&nrc_hal_fe_mutex);
+
+	if (nrc_hal_fe_ops[type] == ops) {
+		if (nrc_hal_fe_hdev)
+			nrc_hal_fe_detach(nrc_hal_fe_hdev, type);
+		nrc_hal_fe_ops[type] = NULL;
+	}
+
+	mutex_unlock(&nrc_hal_fe_mutex);
+}
+EXPORT_SYMBOL(nrc_hal_unregister_frontend);
+
+/*
  * Register HAL operations
  */
 static int nrc_hal_register_ops(struct nrc_hal_ops *ops)
 {
 	int ret = 0;
 
-	mutex_lock(&hal_ops_mutex);
-	if (g_hal_ops) {
+	mutex_lock(&nrc_hal_ops_mutex);
+	if (nrc_g_hal_ops) {
 		ERR("HAL ops already registered");
 		ret = -EEXIST;
 	} else {
-		g_hal_ops = ops;
+		nrc_g_hal_ops = ops;
 	}
-	mutex_unlock(&hal_ops_mutex);
+	mutex_unlock(&nrc_hal_ops_mutex);
 
 	return ret;
 }
 
-/**
+/*
  * Unregister HAL operations
  */
 static void nrc_hal_unregister_ops(void)
 {
-	mutex_lock(&hal_ops_mutex);
-	g_hal_ops = NULL;
-	mutex_unlock(&hal_ops_mutex);
+	mutex_lock(&nrc_hal_ops_mutex);
+	nrc_g_hal_ops = NULL;
+	mutex_unlock(&nrc_hal_ops_mutex);
 }
-
-#define MAX_RETRY_CNT 3
 
 /**
  * nrc_hal_hdev_init - Initialize hdev workqueues and core resources
@@ -152,106 +275,128 @@ static void nrc_hal_hdev_cleanup(struct nrc_hif_device *hdev)
 
 	/* Clean up additional hdev components */
 	nrc_core_exit_debugfs();
-	/* Note: nrc_backend_set_hal_core_refs and nrc_init_credit_queue don't need explicit cleanup */
+	/* After debugfs: its recovery file reads the watchdog */
+	nrc_recovery_wdt_deinit(hdev);
+	/* After the workqueues, debugfs and the watchdog (its bark starts a
+	 * recovery): the last users of hdev->recovery */
+	nrc_recovery_deinit(hdev);
 
 	INFO("HIF device resources cleaned up");
 }
 
-/**
- * Platform driver probe function
- * Called when a platform device is matched with this driver
+/*
+ * nrc_hal_attach - Attach the HAL to the probed SPI device
+ * @spi_info: the device, its private data, HIF ops and debugfs directory
+ *
+ * Called by the backend under its device lock: do not call back into it.
  */
-static int nrc_hal_probe(struct platform_device *pdev)
+static int nrc_hal_attach(const struct nrc_spi_device_info *spi_info)
 {
 	int ret;
-	struct nrc_spi_device_info *spi_info;
+	int type;
 	struct nrc_hif_device *hdev;
 
-	if (!nrc_spi_is_device_available()) {
-		ERR_HIF("HIF backend module not found. Please load nrc_spi module first.");
-		return -ENODEV;
+	/* Log through the HIF (SPI) device */
+	nrc_dbg_init(spi_info->dev);
+	INFO("HIF device found: %s", dev_name(spi_info->dev));
+
+	hdev = nrc_hif_alloc(get_device(spi_info->dev), spi_info->priv,
+			     spi_info->ops);
+	if (!hdev) {
+		ERR_HIF("Failed to allocate HIF device");
+		put_device(spi_info->dev);
+		return -ENOMEM;
 	}
-
-	/* Get SPI device information */
-	spi_info = nrc_spi_get_device_info();
-	if (!spi_info) {
-		ERR_HIF("Failed to get SPI device information");
-		return -ENODEV;
-	}
-
-	if (spi_info->dev) {
-		INFO("HIF device found: %s", dev_name(spi_info->dev));
-	} else {
-		ERR_HIF("HIF device is NULL");
-		return -ENODEV;
-	}
-
-	hdev = nrc_hif_alloc(spi_info->dev, spi_info->priv, spi_info->ops);
-	if (IS_ERR(hdev)) {
-		ERR_HIF("Failed to allocate HIF device: %ld", PTR_ERR(hdev));
-		return PTR_ERR(hdev);
-	}
-
-	/* Set HIF device properties */
-	hdev->dev = &pdev->dev;
-
-	/* Update global platform device reference with actual probed device */
-	nrc_hal_device = pdev;
+	hdev->debugfs = spi_info->debugfs;
 
 	/* Initialize HAL components */
 	ret = nrc_hal_callback_init();
 	if (ret) {
 		ERR_HIF("Failed to initialize HAL callback system: %d", ret);
-		return ret;
+		goto err_hif_free;
 	}
 
-	/* Initialize debug system with Platform device */
-	nrc_dbg_init(&pdev->dev);
-
 	/* Register default HAL operations */
-	nrc_hal_register_ops(nrc_hal_get_default_ops());
-
-	/* Store HIF device in platform data */
-	platform_set_drvdata(pdev, hdev);
+	ret = nrc_hal_register_ops(nrc_hal_get_default_ops());
+	if (ret) {
+		ERR_HIF("Failed to register HAL operations: %d", ret);
+		goto err_callback_cleanup;
+	}
 
 	/* Initialize hdev workqueues and core resources (HW probe is delayed until nw_start) */
 	ret = nrc_hal_hdev_init(hdev);
 	if (ret) {
 		ERR_HIF("Failed to initialize hdev resources: %d", ret);
-		platform_set_drvdata(pdev, NULL);
-		nrc_hif_free(hdev);
-		return ret;
+		goto err_unregister_ops;
 	}
 
-	INFO("NRC HAL platform driver initialized (waiting for frontend)\n");
+	/* Publish the HIF device only once it is fully set up */
+	WRITE_ONCE(nrc_hal_hdev, hdev);
+
+	INFO("NRC HAL attached");
+
+	/*
+	 * Attach the frontends already registered, WLAN first. A failure
+	 * leaves that frontend unattached until it is reloaded or the device
+	 * is attached again; the HAL and the other frontend stay up.
+	 */
+	mutex_lock(&nrc_hal_fe_mutex);
+	nrc_hal_fe_hdev = hdev;
+	for (type = 0; type < NRC_FRONTEND_MAX; type++)
+		nrc_hal_fe_attach(hdev, type);
+	mutex_unlock(&nrc_hal_fe_mutex);
+
 	return 0;
+
+err_unregister_ops:
+	nrc_hal_unregister_ops();
+err_callback_cleanup:
+	nrc_hal_callback_cleanup();
+err_hif_free:
+	nrc_hif_free(hdev);
+	put_device(spi_info->dev);
+	return ret;
 }
 
-/**
- * Platform driver remove function
- * Called when platform device is removed
+/*
+ * nrc_hal_detach - Detach the HAL from the SPI device
+ * @spi_info: the device nrc_hal_attach() was given
+ *
+ * Called by the backend under its device lock, before the device goes away.
  */
-static int nrc_hal_remove(struct platform_device *pdev)
+static void nrc_hal_detach(const struct nrc_spi_device_info *spi_info)
 {
-	struct nrc_hif_device *hdev = platform_get_drvdata(pdev);
+	struct nrc_hif_device *hdev = nrc_hal_hdev;
+	int type;
 
-	// DBG_STATE("HAL: Platform device remove called\n");
+	/* The frontends go first, in reverse attach order, while all works */
+	mutex_lock(&nrc_hal_fe_mutex);
+	nrc_hal_fe_hdev = NULL;
+	for (type = NRC_FRONTEND_MAX - 1; type >= 0; type--)
+		nrc_hal_fe_detach(hdev, type);
+	mutex_unlock(&nrc_hal_fe_mutex);
 
 	/* Ensure device is awake before cleanup to prevent SPI errors */
-	if (hdev && !NRC_PS_IS_AWAKE(hdev)) {
+	if (!NRC_PS_IS_AWAKE(hdev)) {
 		DBG_PS("HAL remove: Device not awake, requesting wake before cleanup");
 		nrc_ps_request_wake_sync(hdev, 2000,
 					 NRC_PS_REASON_HAL_SHUTDOWN);
 	}
+	/* A wake still WAKING has the wake watchdog armed: stop it before the
+	 * hdev teardown below (nrc_hif_free cancels it only after that) */
+	nrc_ps_wake_wd_cancel_sync();
+
+	/*
+	 * Stop the backend's events before what they use goes away: this
+	 * waits for a call into the HAL still running.
+	 */
+	nrc_hal_callback_cleanup();
 
 	/* Clear network device reference */
-	g_nw_from_wlan = NULL;
+	nrc_g_nw_from_wlan = NULL;
 
 	/* Unregister HAL operations */
 	nrc_hal_unregister_ops();
-
-	/* Cleanup HAL callback system */
-	nrc_hal_callback_cleanup();
 
 	/* Perform device reset before module cleanup */
 	nrc_hif_ops_reset_device();
@@ -259,53 +404,23 @@ static int nrc_hal_remove(struct platform_device *pdev)
 	/* Clean up hdev resources and free HIF device
 	 * Note: During this call, hdev is still valid and nrc_hal_core_get_hdev()
 	 * will return the valid hdev pointer. This allows GPIO cleanup to work. */
-	if (hdev) {
-		nrc_hal_hdev_cleanup(hdev);
-		nrc_hif_free(hdev);
-	}
+	nrc_hal_hdev_cleanup(hdev);
+	nrc_hif_free(hdev);
 
-	/* Clear platform driver data AFTER freeing hdev
-	 * This prevents use-after-free by making nrc_hal_core_get_hdev() return NULL
-	 * after all cleanup is complete */
-	platform_set_drvdata(pdev, NULL);
+	/*
+	 * Clear only after the cleanup above, which reaches hdev through
+	 * nrc_hal_core_get_hdev()
+	 */
+	WRITE_ONCE(nrc_hal_hdev, NULL);
 
-	INFO("NRC HAL platform driver removed\n");
-	return 0;
+	INFO("NRC HAL detached");
+	nrc_dbg_init(NULL);
+	put_device(spi_info->dev);
 }
 
-/* ===========================================================================
- * Module Parameters
- * =========================================================================== */
-
-/* Debug level: 0=ERR, 1=WARN, 2=INFO, 3=DBG */
-int nrc_debug_level = DEFAULT_NRC_DBG_LEVEL;
-module_param_named(debug_level, nrc_debug_level, int, 0600);
-MODULE_PARM_DESC(debug_level, "Debug level (0=ERR, 1=WARN, 2=INFO, 3=DBG)");
-
-/* Debug mask: bitmask for categories */
-unsigned long nrc_debug_mask = DEFAULT_NRC_DBG_MASK;
-module_param_named(debug_mask, nrc_debug_mask, ulong, 0600);
-MODULE_PARM_DESC(
-	debug_mask,
-	"Debug category mask (BASIC=0x1, HIF=0x2, WIM=0x4, TX=0x8, RX=0x10, MAC=0x20, CAPI=0x40, PS=0x80, STATE=0x100, BD=0x200, FW=0x400, AMPDU=0x800, CREDIT=0x1000, SLOT=0x2000, BUS=0x4000, ALL=0xFFFFFFFF)");
-
-/* Platform device ID table for matching multiple device names */
-static struct platform_device_id hal_device_ids[] = {
-	{"nrc-hal", 0},
-	{"core", 0},
-	{},
-};
-MODULE_DEVICE_TABLE(platform, hal_device_ids);
-
-/* Platform driver structure */
-struct platform_driver nrc_hal_driver = {
-	.probe = nrc_hal_probe,
-	.remove = nrc_hal_remove,
-	.id_table = hal_device_ids,
-	.driver =
-		{
-			.name = "nrc-hal",
-		},
+static const struct nrc_spi_core_ops nrc_hal_core_ops = {
+	.attach = nrc_hal_attach,
+	.detach = nrc_hal_detach,
 };
 
 /**
@@ -313,54 +428,24 @@ struct platform_driver nrc_hal_driver = {
  *
  * Returns: 0 on success, negative error code on failure
  */
-static int __init nrc_core_init(void)
+int __init nrc_core_init(void)
 {
 	int ret;
 
-	// INFO("NRC Core HAL Module loaded");
-
-	/* Register platform driver */
-	ret = platform_driver_register(&nrc_hal_driver);
-	if (ret) {
-		ERR_HIF("Failed to register HAL platform driver: %d", ret);
-		return ret;
-	}
-
-	/* Create platform device to trigger probe */
-	nrc_hal_device = platform_device_register_simple("core", -1, NULL, 0);
-	if (IS_ERR(nrc_hal_device)) {
-		ERR_HIF("Failed to register HAL platform device: %ld",
-			PTR_ERR(nrc_hal_device));
-		platform_driver_unregister(&nrc_hal_driver);
-		return PTR_ERR(nrc_hal_device);
-	}
-
-	// INFO("NRC HAL platform driver and device registered");
-	return 0;
+	/* Attaches now if the SPI device is probed, else when it is */
+	ret = nrc_spi_register_core(&nrc_hal_core_ops);
+	if (ret)
+		ERR_HIF("Failed to register HAL with the SPI backend: %d", ret);
+	return ret;
 }
 
 /**
  * nrc_core_exit - Cleanup NRC HAL core module
  */
-static void __exit nrc_core_exit(void)
+void nrc_core_exit(void)
 {
-	/* Unregister platform device */
-	if (nrc_hal_device) {
-		platform_device_unregister(nrc_hal_device);
-		nrc_hal_device = NULL;
-	}
-
-	/* Unregister platform driver */
-	platform_driver_unregister(&nrc_hal_driver);
+	nrc_spi_unregister_core(&nrc_hal_core_ops);
 }
-
-module_init(nrc_core_init);
-module_exit(nrc_core_exit);
-
-MODULE_DESCRIPTION("Newracom NRC Core HAL Driver");
-MODULE_AUTHOR("Newracom, Inc.");
-MODULE_LICENSE("Dual BSD/GPL");
-MODULE_VERSION("1.0");
 
 /*
  * Files this module requests through request_firmware(): the firmware image in

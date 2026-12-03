@@ -49,6 +49,7 @@ enum ieee80211_tx_ba_state {
 	IEEE80211_BA_REJECT,
 	IEEE80211_BA_CLOSE,
 	IEEE80211_BA_DISABLE,
+	IEEE80211_BA_BACKOFF,
 };
 
 enum NRC_AMPDU_MODE {
@@ -75,7 +76,6 @@ struct vif_capabilities {
 
 struct nrc_capabilities {
 	uint64_t cap_mask;
-	uint16_t listen_interval;
 	uint32_t bss_max_idle;
 	uint8_t max_vif;
 	struct vif_capabilities vif_caps[NR_NRC_VIF];
@@ -105,9 +105,11 @@ struct nrc_txq {
 };
 
 struct wim_response {
+	struct mutex waiter; /* one request of this cmd from send to response */
+	spinlock_t lock; /* protects work, skb and waiting */
 	struct completion work;
 	struct sk_buff *skb;
-	struct mutex lock; /* Protects work and skb fields */
+	bool waiting; /* a request waits for the response of this cmd */
 };
 
 struct nrc {
@@ -132,11 +134,31 @@ struct nrc {
 	struct tasklet_struct tx_tasklet;
 	struct delayed_work idle_work;
 	struct delayed_work beacon_loss_work;
+	/* a station's channel switch in progress per vif (debugfs sta_csa) */
+	struct nrc_sta_csa {
+		bool active;
+		u32 freq;
+		u8 count;
+		u16 beacon_int;
+		unsigned long at;
+		unsigned long done_at;	/* finished by the driver */
+	} sta_csa[NR_NRC_VIF];
+	int sta_csa_index;
+	struct delayed_work sta_csa_work;
+
+	/* AP, mesh: target TSF kept across a target restart, per vif index (nrc_ap_tsf_*) */
+	struct {
+		u64 tsf;	/* target TSF read at host_us */
+		u64 host_us;	/* boottime just before that read, 0: none yet */
+		bool restore;	/* give it back with the next beacon enable */
+	} ap_tsf[NR_NRC_VIF];
+	struct delayed_work ap_tsf_work;
 
 	/**
 	 * This CC should be followed "ISO 3166-1 alpha-2" code.
 	 */
 	char alpha2[2];
+	bool reg_locked;	/* hint taken or STA linked */
 
 	/* Per-radio channel state (single radio — same for all VIFs) */
 	u8 frame_seqno;
@@ -184,17 +206,21 @@ struct nrc {
 	/* beacon interval (AP) */
 	u16 beacon_int;
 
-	/* vendor specific element*/
-	struct sk_buff *vendor_skb_beacon;
-	struct sk_buff *vendor_skb_probe_req;
-	struct sk_buff *vendor_skb_probe_rsp;
-	struct sk_buff *vendor_skb_assoc_req;
+	/* STA: beacon intervals without a beacon before a beacon loss */
+	u32 beacon_loss_count;
 
-	/* work for removing vendor specific ie for wowlan pattern (AP) */
-	struct delayed_work rm_vendor_ie_wowlan_pattern;
+	/*
+	 * Guards every vif's vendor_skb and the vendor command backup lists.
+	 * Taken after the wiphy lock and state_mtx, never before them.
+	 */
+	struct mutex vendor_ie_mtx;
 
 	/* WLAN module stopping state - prevents RX processing during unregister */
 	atomic_t hw_unregistering;
+
+	/* RX gate: open between mac80211 .start and .stop (nrc_mac_rx_deliver) */
+	spinlock_t rx_gate_lock;
+	bool rx_gate_open;
 
 	/* set frag threshold by mac80211 */
 	s32 frag_threshold;
@@ -211,6 +237,20 @@ struct nrc {
 	/* Debug structure (shared pointer) */
 	struct nrc_debug *debug;
 	struct dentry *debugfs;
+	/* Inputs the WLAN frontend dropped or rejected (debugfs rx_drops) */
+	struct {
+		atomic_t rx_short;	/* 802.11 frame too short */
+		atomic_t twt_ie_short;	/* TWT element too short */
+		atomic_t rx_handler;	/* frame an RX handler refused */
+	} drops;
+};
+
+/* Vendor specific elements for one vif, one buffer per frame type */
+struct nrc_vendor_skbs {
+	struct sk_buff *beacon;
+	struct sk_buff *probe_req;
+	struct sk_buff *probe_rsp;
+	struct sk_buff *assoc_req;
 };
 
 /* vif driver data structure */
@@ -219,9 +259,6 @@ struct nrc_vif {
 	int index;
 	struct net_device *dev;
 
-	/* scan */
-	struct delayed_work scan_timeout;
-
 	/* power save */
 	bool ps_polling;
 
@@ -229,9 +266,23 @@ struct nrc_vif {
 	spinlock_t preassoc_sta_lock;
 	struct list_head preassoc_sta_list;
 
-	/* inactivity */
+	/* inactivity: BSS max idle timer, owned by nrc-pm.c */
 	u32 max_idle_period;
 	struct timer_list max_idle_timer;
+	bool max_idle_ready;	/* initialized (once per vif) */
+	bool max_idle_active;	/* the callback may re-arm it */
+
+	/*
+	 * Vendor specific elements, owned by nrc-mac80211.c. Kept per vif:
+	 * vendor commands arrive on a netdev and the firmware stores them
+	 * per vif. A HW restart re-adds the vif and keeps them.
+	 */
+	struct nrc_vendor_skbs vendor_skb;
+	/* removes the wowlan pattern element (AP) */
+	struct delayed_work rm_vendor_ie_wowlan_pattern;
+	/* removes the remote command element after its countdown (AP) */
+	struct delayed_work remotecmd_work;
+	bool vendor_ready;	/* works initialized (once per vif) */
 
 	/* CQM offload (per-VIF for multi-STA support) */
 	struct timer_list bcn_mon_timer;
@@ -245,6 +296,10 @@ struct nrc_vif {
 
 	/* true once a WIM_CMD_SET channel TLV has been sent to FW for this VIF */
 	bool fw_channel_set;
+
+#if IS_ENABLED(CONFIG_NRC7394_IW_TXPOWER)
+	u32 txpwr_sent;	/* last iw txpower sent to FW */
+#endif
 
 	/* P2p client NoA */
 	struct ieee80211_noa_data noa;
@@ -270,7 +325,7 @@ static inline int hw_vifindex(struct ieee80211_vif *vif)
  * nrc_has_associated_sta_vif - check if any STA VIF is currently associated
  * @nw: driver state
  *
- * Returns true if at least one STA-type VIF has completed association.
+ * Return: true if at least one STA-type VIF has completed association.
  */
 static inline bool nrc_has_associated_sta_vif(struct nrc *nw)
 {
@@ -289,6 +344,9 @@ struct tx_ba_session {
 	u16 tid;
 	enum ieee80211_tx_ba_state state;
 	uint32_t ba_req_last_jiffies;
+	unsigned long addba_jiffies;	/* TX_START: the ADDBA request goes out */
+	unsigned long retry_jiffies;	/* IEEE80211_BA_BACKOFF: ask again from then on */
+	u8 fails;			/* ADDBA requests in a row that failed */
 	struct work_struct ba_session_work;
 };
 
@@ -307,9 +365,10 @@ struct nrc_sta {
 	enum ieee80211_sta_state state;
 	struct list_head list;
 
-	/* keys */
-	struct ieee80211_key_conf *ptk;
-	struct ieee80211_key_conf *gtk;
+	/* keys: published by set_key after the FW install succeeds, read by RX
+	 * (and the deauth helper) under RCU */
+	struct ieee80211_key_conf __rcu *ptk;
+	struct ieee80211_key_conf __rcu *gtk;
 
 	/* period */
 	uint16_t listen_interval;

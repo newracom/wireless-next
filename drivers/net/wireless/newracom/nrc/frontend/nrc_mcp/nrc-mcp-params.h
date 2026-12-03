@@ -15,6 +15,10 @@
 /* Forward declaration */
 struct mcp_priv;
 
+/* Module parameters fw_name and bd_name (nrc-mcp-module.c) */
+extern char *nrc_mcp_fw_name;
+extern char *nrc_mcp_bd_name;
+
 /**
  * nrc_mcp_sync_params - Synchronize MCP parameters to mcp_priv structure
  * @mcp: MCP device structure

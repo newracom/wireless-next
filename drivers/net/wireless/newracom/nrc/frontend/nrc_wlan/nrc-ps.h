@@ -23,17 +23,27 @@ int nrc_ps_set_mode(struct nrc *nw, enum NRC_PS_MODE mode, u64 timeout,
  */
 #define NRC_PS_DEFAULT_TIMEOUT_MS	3000
 
-/* Dynamic PS functions - runtime controlled via hdev->ps.supports_dynamic_ps */
+/* Dynamic PS functions: active when the hw announced SUPPORTS_DYNAMIC_PS */
+static inline bool nrc_ps_dyn_enabled(struct nrc *nw)
+{
+	return ieee80211_hw_check(nw->hw, SUPPORTS_DYNAMIC_PS);
+}
+
 void nrc_ps_dyn_init(struct nrc *nw);
+void nrc_ps_bcn_mon_restart(struct nrc *nw);
 void nrc_ps_dyn_deinit(struct nrc *nw);
 void nrc_ps_dyn_start(struct nrc *nw, int busy_delay_ms,
 		      enum NRC_PS_REASON reason);/* Start PS timer with a busy-guard delay (ms) to defer sleep entry.
  * Pass 0 for a normal base-timeout start. */
 void nrc_ps_dyn_stop(struct nrc *nw, enum NRC_PS_REASON reason);
+void nrc_ps_wake_for_cmd(struct nrc *nw, int timeout_ms,
+			 enum NRC_PS_REASON reason);
+void nrc_ps_cmd_done(struct nrc *nw, enum NRC_PS_REASON reason);
+void nrc_ps_dyn_now(struct nrc *nw);
+void nrc_ps_twt_update(struct nrc *nw);
 
 int nrc_ps_set_idle_mode(struct nrc *nw, char *msg);
 int nrc_ps_set_idle_mode_delay(struct nrc *nw, char *msg, int delay_ms);
 void nrc_ps_set_idle_mode_work_handler(struct work_struct *work);
-const char *nrc_ps_get_state_str(struct nrc *nw);
 
 #endif

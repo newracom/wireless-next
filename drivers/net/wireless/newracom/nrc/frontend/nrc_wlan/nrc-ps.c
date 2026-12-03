@@ -20,7 +20,7 @@
 /* Local module headers */
 #include "nrc-mac80211.h"
 #include "nrc-ps.h"
-#include "nrc-twt-sched.h"
+#include "nrc-wlan-ext.h"
 
 #define ATOMIC_LOCK_UNLOCKED (0)
 #define ATOMIC_LOCK_LOCKED (1)
@@ -54,6 +54,25 @@ static bool nrc_has_active_ap_vif(struct nrc *nw)
 	return false;
 }
 
+/* nrc_ps_bcn_mon_restart - re-arm the beacon monitors of associated STA VIFs */
+void nrc_ps_bcn_mon_restart(struct nrc *nw)
+{
+	int i;
+
+	if (nw->params->disable_cqm)
+		return;
+	for (i = 0; i < NR_NRC_VIF; i++) {
+		struct nrc_vif *i_vif;
+
+		if (!nw->vif[i] || nw->vif[i]->type != NL80211_IFTYPE_STATION)
+			continue;
+		i_vif = to_i_vif(nw->vif[i]);
+		if (i_vif->associated)
+			mod_timer(&i_vif->bcn_mon_timer,
+				  jiffies + msecs_to_jiffies(i_vif->beacon_timeout));
+	}
+}
+
 /**
  * nrc_ps_set_mode - Set power save mode
  * @nw: NRC structure
@@ -83,6 +102,13 @@ int nrc_ps_set_mode(struct nrc *nw, enum NRC_PS_MODE mode, u64 timeout,
 		INFO_PS("PS sleep suppressed: AP VIF active (concurrent mode)");
 		return 0;
 	}
+
+	/*
+	 * The HAL would refuse the sleep now (a command holds the device
+	 * awake, or STA TWT SP timing): asked before the queues are stopped.
+	 */
+	if (mode >= NRC_PS_DEEPSLEEP_TIM && !nrc_hal_ops_ps_sleep_allowed())
+		return -EAGAIN;
 
 	/* Simple logging - HAL handles state/mode checking */
 	if (mode == NRC_PS_NONE) {
@@ -135,7 +161,11 @@ int nrc_ps_set_mode(struct nrc *nw, enum NRC_PS_MODE mode, u64 timeout,
 	/* Request sleep via HAL (handles state machine + HW ops) */
 	ret = nrc_hal_ops_ps_request_sleep(mode, timeout, wowlan, reason);
 
-	if (ret < 0) {
+	if (ret == -EAGAIN || ret == -EBUSY) {
+		/* refused for now (raced with a hold or a TWT SP): no recovery */
+		ieee80211_wake_queues(hw);
+		nrc_ps_bcn_mon_restart(nw);
+	} else if (ret < 0) {
 		/* Sleep failed - resume operations */
 		ieee80211_wake_queues(hw);
 
@@ -156,23 +186,7 @@ int nrc_ps_set_mode(struct nrc *nw, enum NRC_PS_MODE mode, u64 timeout,
 			}
 			nrc_ps_dyn_start(nw, fallback_timeout + 2000,
 					 NRC_PS_REASON_TARGET_FAILED_ENTER_PS);
-			if (!nw->params->disable_cqm) {
-				for (_i = 0; _i < NR_NRC_VIF; _i++) {
-					struct nrc_vif *_iv;
-
-					if (!nw->vif[_i] ||
-					    nw->vif[_i]->type !=
-						    NL80211_IFTYPE_STATION)
-						continue;
-					_iv = to_i_vif(nw->vif[_i]);
-					if (_iv->associated)
-						mod_timer(
-							&_iv->bcn_mon_timer,
-							jiffies +
-								msecs_to_jiffies(
-									_iv->beacon_timeout));
-				}
-			}
+			nrc_ps_bcn_mon_restart(nw);
 		}
 	}
 
@@ -180,6 +194,7 @@ done:
 	mutex_unlock(&ps_set_mode);
 	return ret;
 }
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_ps_set_mode);
 
 /* Dynamic PS */
 
@@ -192,6 +207,24 @@ static void nrc_ps_dynamic_work(struct work_struct *work)
 	VBS_PS("PS timer start: to=%dms ex=%dms busy_delay=%dms st=%s",
 	       nw->hdev->ps.timeout, nw->params->extra_ps_timeout,
 	       atomic_read(&nw->ps_busy_delay_ms), NRC_DRV_STATE_STR(hdev));
+
+	/*
+	 * The HAL refuses sleep now (a command holds the device awake, or STA
+	 * TWT SP timing); the command end or the SP end asks again. The
+	 * busy-guard is cleared, or that plain re-arm would be suppressed.
+	 */
+	if (!nrc_hal_ops_ps_sleep_allowed()) {
+		atomic_set(&nw->ps_busy_delay_ms, 0);
+		DBG_PS("sleep not allowed now, skip PS");
+		return;
+	}
+
+	/* armed before the disassociation: no AP, FW refuses */
+	if (!nrc_has_associated_sta_vif(nw)) {
+		atomic_set(&nw->ps_busy_delay_ms, 0);
+		DBG_PS("not associated, skip PS");
+		return;
+	}
 
 	/*
 	 * If a busy-guard delay was requested (e.g. BA setup, netlink cmd),
@@ -210,15 +243,15 @@ static void nrc_ps_dynamic_work(struct work_struct *work)
 	 * sleeping while TX work handlers are still processing frames.
 	 * This replaces the old per-packet PS delay logic in nrc-tx.c.
 	 */
-	if (NRC_QUEUE_HAS_DATA(hdev) || NRC_MCP_QUEUE_HAS_DATA(hdev) ||
-	    atomic_read(&hdev->queue_pending) ||
-	    atomic_read(&hdev->mcp_queue_pending)) {
-		DBG_PS("TX active, defer PS (wlan_q=%d/%d mcp_q=%d/%d pending=%d/%d)",
-		       NRC_FRAME_QUEUE_LEN(hdev), NRC_WIM_QUEUE_LEN(hdev),
-		       NRC_MCP_FRAME_QUEUE_LEN(hdev),
-		       NRC_MCP_WIM_QUEUE_LEN(hdev),
-		       atomic_read(&hdev->queue_pending),
-		       atomic_read(&hdev->mcp_queue_pending));
+	if (nrc_hal_ops_tx_has_pending()) {
+		DBG_PS("TX pending, defer PS");
+		nrc_ps_dyn_start(nw, 0, NRC_PS_REASON_DRV_DYNAMIC_PS);
+		return;
+	}
+
+	/* A sync WIM is awaiting its response: a SET_PS would queue behind it in FW */
+	if (atomic_read(&hdev->wim_waiting)) {
+		DBG_PS("WIM response pending, defer PS");
 		nrc_ps_dyn_start(nw, 0, NRC_PS_REASON_DRV_DYNAMIC_PS);
 		return;
 	}
@@ -244,20 +277,7 @@ static void nrc_ps_dynamic_work(struct work_struct *work)
 		return;
 	}
 
-	/*
-	 * TWT configured but session not yet established: suppress sleep.
-	 * twt_sched is created at module load when twt_sp is set, but the
-	 * TWT session is only active when twt_sched->started is true.
-	 * Calling DEEPSLEEP_TIM before the session starts conflicts with FW
-	 * TWT init.  Sleep is driven by TWT QUIET events once started.
-	 */
-	if (nw->params->twt_sp > 0 && nw->params->twt_force_sleep &&
-	    nw->twt_sched && !READ_ONCE(nw->twt_sched->started)) {
-		DBG_PS("TWT configured but not yet active — skip DEEPSLEEP_TIM");
-		return;
-	}
-
-	/* Use unified PS set mode path */
+	/* Use unified PS set mode path (TWT: the HAL schedules it on the SPs) */
 	nrc_ps_set_mode(nw, NRC_PARAM_POWER_SAVE(hdev),
 			hdev->params->sleep_duration[0] *
 				(hdev->params->sleep_duration[1] ? 1000 : 1),
@@ -274,7 +294,7 @@ static void nrc_ps_timeout_timer(struct timer_list *t)
 
 void nrc_ps_dyn_init(struct nrc *nw)
 {
-	if (!nw->hdev->ps.supports_dynamic_ps)
+	if (!nrc_ps_dyn_enabled(nw))
 		return;
 
 	atomic_set(&nw->ps_busy_delay_ms, 0);
@@ -287,14 +307,15 @@ void nrc_ps_dyn_init(struct nrc *nw)
 
 void nrc_ps_dyn_deinit(struct nrc *nw)
 {
-	if (!nw->hdev->ps.supports_dynamic_ps)
+	if (!nrc_ps_dyn_enabled(nw))
 		return;
 
 	atomic_set(&nw->ps_busy_delay_ms, 0);
 
-	/* Cancel timer and pending work */
+	/* the work may re-arm it before seeing hw_unregistering */
 	del_timer_sync(&nw->dynamic_ps_timer);
 	cancel_work_sync(&nw->dynamic_ps_work);
+	del_timer_sync(&nw->dynamic_ps_timer);
 }
 
 /**
@@ -306,18 +327,13 @@ void nrc_ps_dyn_deinit(struct nrc *nw)
  *                 needs at least N ms to complete (e.g. beacon wait, EAPOL).
  * @reason:        Why PS is being (re-)started; used only for debug logging.
  *
- * Single entry point for all dynamic PS timer arming.  Handles two modes:
- *
- *  TWT mode (twt_sched && twt_force_sleep):
- *    Timeout = TWT service period (sp).  hdev->ps.timeout is updated so the
- *    work handler and debugfs always reflect the active TWT interval.
- *    busy-guard and scan checks are bypassed — TWT timing is AP-dictated.
- *
- *  Normal mode:
- *    Timeout = max(ps.timeout + extra_ps_timeout, busy_delay_ms).
- *    If a busy-guard is already active (ps_busy_delay_ms != 0), a plain
- *    start (busy_delay_ms == 0) is suppressed so the guard is not cancelled
- *    prematurely.
+ * Single entry point for all dynamic PS timer arming.
+ * Timeout = max(ps.timeout + extra_ps_timeout, busy_delay_ms).
+ * If a busy-guard is already active (ps_busy_delay_ms != 0), a plain
+ * start (busy_delay_ms == 0) is suppressed so the guard is not cancelled
+ * prematurely. Under a STA TWT session the HAL accepts the resulting sleep
+ * request only outside an SP and not just before the next one, and asks for
+ * one at each SP end (nrc_ps_dyn_now).
  */
 void nrc_ps_dyn_start(struct nrc *nw, int busy_delay_ms,
 		      enum NRC_PS_REASON reason)
@@ -325,25 +341,16 @@ void nrc_ps_dyn_start(struct nrc *nw, int busy_delay_ms,
 	int base_timeout = nw->hdev->ps.timeout + nw->params->extra_ps_timeout;
 	int timeout;
 
-	if (!nw->hdev->ps.supports_dynamic_ps || !NRC_DRV_IS_READY(nw->hdev))
+	if (!nrc_ps_dyn_enabled(nw) || !NRC_DRV_IS_READY(nw->hdev))
 		return;
 
-	/* TWT force-sleep: timer period is the TWT service period */
-	if (nw->twt_sched && nw->params->twt_force_sleep) {
-		timeout = (int)(div_u64(nw->twt_sched->sp, USEC_PER_MSEC));
-		nw->hdev->ps.timeout = timeout;
-		goto arm_timer;
-	}
-
-	/*
-	 * TWT configured but session not yet established: suppress timer.
-	 * twt_sched->started becomes true only after TWT negotiation completes.
-	 */
-	if (nw->params->twt_sp > 0 && nw->params->twt_force_sleep &&
-	    nw->twt_sched && !READ_ONCE(nw->twt_sched->started)) {
-		DBG_PS("dyn_start: suppressed — TWT configured but not yet active");
+	/* Unload has begun: a timer armed now would outlive the module */
+	if (atomic_read(&nw->hw_unregistering))
 		return;
-	}
+
+	/* no AP: stay awake until associated */
+	if (!nrc_has_associated_sta_vif(nw))
+		return;
 
 	/* Normal dynamic PS guards */
 	if (nw->params->power_save == 0 || nw->hdev->ps.timeout <= 0)
@@ -367,9 +374,16 @@ void nrc_ps_dyn_start(struct nrc *nw, int busy_delay_ms,
 	atomic_set(&nw->ps_busy_delay_ms, busy_delay_ms);
 	timeout = busy_delay_ms > base_timeout ? busy_delay_ms : base_timeout;
 
-arm_timer:
 	DBG_PS("dyn_start: t=%d bd=%d r=%d", timeout, busy_delay_ms, reason);
 	mod_timer(&nw->dynamic_ps_timer, jiffies + msecs_to_jiffies(timeout));
+}
+
+/* nrc_ps_dyn_now - make the PS mode request now (HAL: STA TWT SP end) */
+void nrc_ps_dyn_now(struct nrc *nw)
+{
+	if (nw && nrc_ps_dyn_enabled(nw) &&
+	    NRC_DRV_IS_READY(nw->hdev))
+		schedule_work(&nw->dynamic_ps_work);
 }
 
 void nrc_ps_dyn_stop(struct nrc *nw, enum NRC_PS_REASON reason)
@@ -378,7 +392,7 @@ void nrc_ps_dyn_stop(struct nrc *nw, enum NRC_PS_REASON reason)
 
 	atomic_set(&nw->ps_busy_delay_ms, 0);
 
-	if (!hdev->ps.supports_dynamic_ps)
+	if (!nrc_ps_dyn_enabled(nw))
 		return;
 
 	if (NRC_DRV_IS_READY(hdev) && hdev->ps.timeout > 0) {
@@ -392,6 +406,58 @@ void nrc_ps_dyn_stop(struct nrc *nw, enum NRC_PS_REASON reason)
 	}
 }
 
+/**
+ * nrc_ps_wake_for_cmd - Keep the device awake for a command (netlink, flush)
+ * @nw: NRC driver instance
+ * @timeout_ms: longest wait for the device to run
+ * @reason: wake reason
+ *
+ * The HAL holds the device awake until nrc_ps_cmd_done(), which every call
+ * needs, also on failure (the HAL logs a device that does not run; the
+ * command then fails by itself). The PS idle timer is stopped meanwhile.
+ */
+void nrc_ps_wake_for_cmd(struct nrc *nw, int timeout_ms,
+			 enum NRC_PS_REASON reason)
+{
+	nrc_hal_ops_ps_hold_awake(timeout_ms, reason);
+	nrc_ps_dyn_stop(nw, reason);
+}
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_ps_wake_for_cmd);
+
+/* nrc_ps_cmd_done - drop this command's hold; re-arm the idle timer */
+void nrc_ps_cmd_done(struct nrc *nw, enum NRC_PS_REASON reason)
+{
+	nrc_hal_ops_ps_release_awake();
+	nrc_ps_dyn_start(nw, 0, reason);
+}
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_ps_cmd_done);
+
+/**
+ * nrc_ps_twt_update - Tell the HAL whether STA TWT PS may run
+ * @nw: NRC driver instance
+ *
+ * TWT PS needs one associated STA VIF and no other VIF (monitor excepted):
+ * the TWT TX hold covers the shared HAL queue, so frames of another VIF (AP,
+ * mesh, second STA) would wait for the STA's SP. The HAL checks the rest
+ * (power save).
+ * Called on association changes, VIF add/remove and restart.
+ */
+void nrc_ps_twt_update(struct nrc *nw)
+{
+	int i, vifs = 0;
+	bool sta = false;
+
+	for (i = 0; i < ARRAY_SIZE(nw->vif); i++) {
+		if (!nw->vif[i] || nw->vif[i]->type == NL80211_IFTYPE_MONITOR)
+			continue;
+		vifs++;
+		if (nw->vif[i]->type == NL80211_IFTYPE_STATION &&
+		    to_i_vif(nw->vif[i])->associated)
+			sta = true;
+	}
+	nrc_hal_ops_ps_twt_enable(sta && vifs == 1);
+}
+
 int nrc_ps_set_idle_mode(struct nrc *nw, char *msg)
 {
 	if (nrc_idle_mode_get_state(nw)) {
@@ -403,15 +469,18 @@ int nrc_ps_set_idle_mode(struct nrc *nw, char *msg)
 
 	return -1;
 }
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_ps_set_idle_mode);
 
 /* This delay gives a chance to connect with scanned info before entering idle mode */
 int nrc_ps_set_idle_mode_delay(struct nrc *nw, char *msg, int delay_ms)
 {
-	if (nw->hdev->event_workqueue == NULL)
+	struct workqueue_struct *wq = READ_ONCE(nw->hdev->event_workqueue);
+
+	if (!wq)
 		return -1;
 
 	DBG_MAC("Entering IDLE with delay:%s (%dms)", msg, delay_ms);
-	queue_delayed_work(nw->hdev->event_workqueue, &nw->idle_work,
+	queue_delayed_work(wq, &nw->idle_work,
 			   msecs_to_jiffies(delay_ms));
 
 	return 0;
@@ -439,13 +508,3 @@ void nrc_ps_set_idle_mode_work_handler(struct work_struct *work)
 	mutex_unlock(&nw->state_mtx);
 }
 
-/**
- * nrc_ps_get_state_str - Get current power save state as string
- * @nw: NRC structure
- *
- * Returns: String representation of current power save state
- */
-const char *nrc_ps_get_state_str(struct nrc *nw)
-{
-	return NRC_PS_STATE_STR(nw->hdev);
-}

@@ -19,6 +19,9 @@ struct work_struct;
 
 /* State Machine API - Single entry point for all PS state transitions */
 
+/* nrc_ps_handle_event(): a wake request held until the sleep entry ends */
+#define NRC_PS_WAKE_DEFERRED 2
+
 /**
  * nrc_ps_handle_event - Handle PS state machine event
  * @hdev: HIF device structure
@@ -27,7 +30,9 @@ struct work_struct;
  * This is the SINGLE entry point for all PS state transitions.
  * All state changes must go through this function to maintain consistency.
  *
- * Returns: 0 on success, negative error code on failure
+ * Returns: 0 on success, 1 if already in the requested state,
+ * NRC_PS_WAKE_DEFERRED for a wake request held until the sleep entry ends,
+ * negative error code on failure
  */
 int nrc_ps_handle_event(struct nrc_hif_device *hdev,
 			struct nrc_ps_event_data *event_data);
@@ -37,10 +42,11 @@ int nrc_ps_handle_event(struct nrc_hif_device *hdev,
  * @hdev: HIF device structure
  * @reason: Reason for wake request
  *
- * Safe to call from atomic context. Sets wake_pending flag and
- * triggers GPIO immediately without workqueue.
+ * Safe to call from atomic context. Raises the wakeup GPIO at once, except
+ * during a sleep entry (SLEEPING): the wake is held until the entry ends.
  *
- * Returns: 0 if wake initiated, 1 if already awake, negative on error
+ * Returns: 0 if wake initiated or deferred until the sleep entry ends,
+ * 1 if already awake, negative on error
  */
 int nrc_ps_request_wake(struct nrc_hif_device *hdev, enum NRC_PS_REASON reason);
 
@@ -59,6 +65,11 @@ int nrc_ps_request_wake_sync(struct nrc_hif_device *hdev, int timeout_ms,
 
 /* PS Interrupt Handler */
 void nrc_ps_handle_fw_ready(void);
+
+/* Wake watchdog and host wake line (see "Wake Watchdog" in nrc-ps.c) */
+void nrc_ps_wake_gpio_release(struct nrc_hif_device *hdev);
+void nrc_ps_wake_wd_kick(struct nrc_hif_device *hdev, bool reloaded);
+void nrc_ps_wake_wd_cancel_sync(void);
 
 /* HAL Master PS Operations */
 
@@ -85,5 +96,17 @@ int nrc_hal_ps_request_sleep(enum NRC_PS_MODE mode, u64 timeout,
  * Returns: 0 on success, negative on failure
  */
 int nrc_hal_ps_request_wake(int timeout_ms, enum NRC_PS_REASON reason);
+
+/* STA TWT session: SP-scheduled Non-TIM sleep */
+void nrc_ps_twt_init(struct nrc_hif_device *hdev);
+void nrc_ps_twt_deinit(struct nrc_hif_device *hdev);
+void nrc_ps_twt_sp(struct nrc_hif_device *hdev, bool start);
+void nrc_hal_ps_twt_enable(bool enable);
+
+/* Frontend PS ops (nrc_hal_ops) */
+int nrc_hal_ps_request_tx_wake(bool mgmt);
+bool nrc_hal_ps_sleep_allowed(void);
+int nrc_hal_ps_hold_awake(int timeout_ms, enum NRC_PS_REASON reason);
+void nrc_hal_ps_release_awake(void);
 
 #endif /* _NRC_PS_H_ */

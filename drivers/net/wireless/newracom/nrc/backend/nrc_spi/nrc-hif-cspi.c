@@ -11,13 +11,18 @@
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/smp.h>
 #include <linux/spi/spi.h>
-#include <linux/timekeeping.h>
 #include <linux/wait.h>
+#include <linux/version.h>
 
 /* Assembly headers - compatibility for different kernel versions */
+#if KERNEL_VERSION(6, 12, 0) <= LINUX_VERSION_CODE
+#include <linux/unaligned.h>
+#else
 #include <asm/unaligned.h>
+#endif
 
 /* Common directory headers - Core */
 #include "nrc.h"
@@ -34,7 +39,7 @@
 #include "nrc-wim-types.h"
 
 /* Global SPI private data for module-wide access */
-struct nrc_spi_priv *g_spi_priv = NULL;
+struct nrc_spi_priv *nrc_g_spi_priv;
 static DEFINE_SPINLOCK(g_spi_priv_lock);
 
 /* Local module headers */
@@ -44,6 +49,25 @@ static DEFINE_SPINLOCK(g_spi_priv_lock);
 #include "nrc-spi-params.h"
 #include "nrc-spi-gpio.h"
 #include "nrc-debug.h"
+
+/* The device should answer SPI now: an error is real, not a sleep race */
+static bool spi_dev_awake(struct nrc_spi_priv *priv)
+{
+	return priv && priv->hdev && !NRC_PS_IS_ASLEEP(priv->hdev) &&
+	       !NRC_PS_IS_SLEEPING(priv->hdev);
+}
+
+/* SPI transfer failed or not ACKed while the device is awake: count it in
+ * hdev->stats.spi_err and log rate-limited. Persistent failures reach
+ * recovery through the existing FW-lost check (TX failure, TX slot timeout,
+ * WIM timeout), which reports a chip whose sys reg read keeps failing.
+ */
+#define NRC_SPI_ERR(_priv, fmt, ...)                                       \
+	do {                                                               \
+		if (spi_dev_awake(_priv))                                  \
+			NRC_HIF_STAT_ERR((_priv)->hdev, spi_err, "SPI " fmt, \
+					 ##__VA_ARGS__);                   \
+	} while (0)
 
 /* IRQ debug macro with multi-category mask for better visibility across contexts */
 #define VBS_IRQ(fmt, ...) VBS(CAT(TX) | CAT(RX) | CAT(BUS), fmt, ##__VA_ARGS__)
@@ -67,23 +91,8 @@ static bool spi_check_core_refs(struct nrc_spi_priv *priv, const char *caller)
 		return false;
 	}
 
-	/* Enhanced pointer validation */
 	if (!priv->hdev) {
 		ERR("%s: Core module hdev is NULL", caller);
-		return false;
-	}
-
-	/* Check for invalid low-memory addresses */
-	if ((unsigned long)priv->hdev < PAGE_SIZE) {
-		ERR("%s: Core module hdev in invalid low memory (hdev=%p)",
-		    caller, priv->hdev);
-		return false;
-	}
-
-	/* Validate kernel virtual address range */
-	if (!virt_addr_valid(priv->hdev)) {
-		ERR("%s: Core module hdev not in valid kernel address space (hdev=%p)",
-		    caller, priv->hdev);
 		return false;
 	}
 
@@ -93,7 +102,7 @@ static bool spi_check_core_refs(struct nrc_spi_priv *priv, const char *caller)
 /**
  * spi_trigger_hal_event - Trigger HAL layer event
  * @priv: SPI private data
- * @event_type: Type of event to trigger
+ * @event: event to deliver
  * @caller: calling function name
  */
 static void spi_trigger_hal_event(struct nrc_spi_priv *priv,
@@ -146,32 +155,6 @@ static inline void spi_set_transfer(struct spi_transfer *xfer, void *tx,
 	xfer->len = len;
 }
 
-int _c_spi_write_dummy(struct spi_device *spi)
-{
-	struct spi_transfer xfer[2] = {
-		{0},
-	};
-	u32 dummy = 0xffffffff;
-	u8 tx[8];
-#ifndef CONFIG_SPI_HALF_DUPLEX
-	u8 rx[8];
-#endif
-	ssize_t status;
-
-	memset(tx, 0xff, sizeof(tx));
-#ifndef CONFIG_SPI_HALF_DUPLEX
-	spi_set_transfer(&xfer[0], tx, rx, 8);
-#else
-	spi_set_transfer(&xfer[0], tx, NULL, 8);
-#endif
-	dummy = 0xffffffff;
-	spi_set_transfer(&xfer[1], &dummy, NULL, sizeof(dummy));
-
-	status = spi_sync_transfer(spi, xfer, 2);
-
-	return 0;
-}
-
 static int _c_spi_read_regs(struct spi_device *spi, u8 addr, u8 *buf,
 			    ssize_t size)
 {
@@ -180,9 +163,7 @@ static int _c_spi_read_regs(struct spi_device *spi, u8 addr, u8 *buf,
 	};
 	u32 cmd, crc, dummy;
 	u8 tx[8];
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	u8 rx[8];
-#endif
 	ssize_t status;
 	int arr_len;
 	struct nrc_spi_priv *priv = spi_get_drvdata(spi);
@@ -199,11 +180,7 @@ static int _c_spi_read_regs(struct spi_device *spi, u8 addr, u8 *buf,
 	put_unaligned_be32(cmd, (u32 *)tx);
 	tx[4] = (compute_crc7(tx, 4) << 1) | 0x1;
 
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	spi_set_transfer(&xfer[0], tx, rx, 8);
-#else
-	spi_set_transfer(&xfer[0], tx, NULL, 8);
-#endif
 	spi_set_transfer(&xfer[1], NULL, buf, size);
 	spi_set_transfer(&xfer[2], NULL, &crc, sizeof(crc));
 
@@ -216,36 +193,25 @@ static int _c_spi_read_regs(struct spi_device *spi, u8 addr, u8 *buf,
 	arr_len = (size > 1) ? ARRAY_SIZE(xfer) : 2;
 	status = spi_sync_transfer(spi, xfer, arr_len);
 	if (status < 0) {
-		if (priv && priv->hdev && !NRC_PS_IS_ASLEEP(priv->hdev) &&
-		    !NRC_PS_IS_SLEEPING(priv->hdev)) {
-			ERR("reading spi failed(%zd) (ps=%s, drv=%s).", status,
+		NRC_SPI_ERR(priv, "read failed(%zd) (ps=%s, drv=%s)", status,
 			    NRC_PS_STATE_STR(priv->hdev),
 			    NRC_DRV_STATE_STR(priv->hdev));
-		}
 		return status;
 	}
 
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	if (rx[7] != C_SPI_ACK) {
-		if (priv && priv->hdev && !NRC_PS_IS_ASLEEP(priv->hdev) &&
-		    !NRC_PS_IS_SLEEPING(priv->hdev) && !priv->boot_poll) {
+		if (spi_dev_awake(priv) && !priv->boot_poll) {
 			/* No WARN_ON(): expected during not-ready polling. */
-			ERR("SPI ACK is invalid (PS state: %s)",
-			    NRC_PS_STATE_STR(priv->hdev));
+			NRC_HIF_STAT_ERR(priv->hdev, spi_err,
+					 "SPI ACK invalid (PS state: %s)",
+					 NRC_PS_STATE_STR(priv->hdev));
 		}
 		/* During sleep polling (SLEEPING state), invalid ACK is expected */
 		return -EIO;
 	}
-#endif
 
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	if (size == 1)
 		buf[0] = rx[6];
-#else
-	/* Half duplex can't handle size 1 and 2 */
-	if (size <= 2)
-		INFO("[%s] Half duplex can't handle size 1 and 2...", __func__);
-#endif
 	return 0;
 }
 
@@ -256,61 +222,59 @@ static int _c_spi_write_reg(struct spi_device *spi, u8 addr, u8 data)
 	};
 	u32 cmd, dummy;
 	u8 tx[8];
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	u8 rx[8];
-#endif
 	ssize_t status;
 	struct nrc_spi_priv *priv = spi_get_drvdata(spi);
 
 	cmd = C_SPI_WRITE | C_SPI_FIXED | C_SPI_ADDR(addr) | C_SPI_WDATA(data);
 	put_unaligned_be32(cmd, (u32 *)tx);
 	tx[4] = (compute_crc7(tx, 4) << 1) | 0x1;
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	spi_set_transfer(&xfer[0], tx, rx, 8);
-#else
-	spi_set_transfer(&xfer[0], tx, NULL, 8);
-#endif
 	dummy = 0xffffffff;
 	spi_set_transfer(&xfer[1], &dummy, NULL, sizeof(dummy));
 
 	status = spi_sync_transfer(spi, xfer, 2);
 	if (status < 0) {
-		if (priv && priv->hdev && !NRC_PS_IS_ASLEEP(priv->hdev) &&
-		    !NRC_PS_IS_SLEEPING(priv->hdev)) {
-			ERR("writing spi failed(%zd) (ps=%s, drv=%s).", status,
+		NRC_SPI_ERR(priv, "write failed(%zd) (ps=%s, drv=%s)", status,
 			    NRC_PS_STATE_STR(priv->hdev),
 			    NRC_DRV_STATE_STR(priv->hdev));
-		}
 		return status;
 	}
 
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	/* In case of spi reset, skip a process for confirming spi ack */
 	if (C_SPI_WDATA(data) != 0xC8) {
 		if (rx[7] != C_SPI_ACK) {
-			if (priv && priv->hdev &&
-			    !NRC_PS_IS_ASLEEP(priv->hdev) &&
-			    !NRC_PS_IS_SLEEPING(priv->hdev)) {
+			if (spi_dev_awake(priv)) {
 				/*
 				 * Both TIM and NonTIM deep sleep wake via 0xDC (FW reload path).
 				 * During this transition the device is in ROM mode and will not
-				 * respond with a valid SPI ACK. Suppress WARN_ON for both modes.
+				 * respond with a valid SPI ACK. Log as verbose for both modes.
 				 */
 				if (NRC_PS_IS_DEEPSLEEP(priv->hdev)) {
 					VBS_BUS("SPI ACK missing (rx[7]=0x%02x, PS state: %s) - deep sleep wake race",
 						rx[7],
 						NRC_PS_STATE_STR(priv->hdev));
+				} else if (priv->in_rom_mode_recovery) {
+					/*
+					 * ROM bootloader does not implement SPI write ACK.
+					 * Expected during ROM mode recovery (nrc_cspi_enable_irq
+					 * handshake attempt): log verbose, not counted in spi_err.
+					 * Record the failure so spi_process_device_status can
+					 * distinguish a hard WDT crash from a transient race.
+					 */
+					VBS_BUS("SPI ACK missing (rx[7]=0x%02x) - ROM mode recovery, write not ACKed by bootloader",
+						rx[7]);
+					priv->rom_mode_write_failed = true;
 				} else {
-					WARN_ON_ONCE(1);
-					ERR("SPI ACK is invalid (rx[7]=0x%02x, PS state: %s)",
-					    rx[7],
-					    NRC_PS_STATE_STR(priv->hdev));
+					NRC_HIF_STAT_ERR(priv->hdev, spi_err,
+							 "SPI ACK invalid (rx[7]=0x%02x, PS %s)",
+							 rx[7],
+							 NRC_PS_STATE_STR(priv->hdev));
 				}
 			}
 			return -EIO;
 		}
 	}
-#endif
 
 	return 0;
 }
@@ -322,9 +286,7 @@ static ssize_t _c_spi_read(struct spi_device *spi, u8 *buf, ssize_t size)
 	};
 	u32 cmd, crc, dummy;
 	u8 tx[8];
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	u8 rx[8];
-#endif
 	ssize_t status;
 	u8 *aligned_buf = NULL;
 	u8 *original_buf = buf;
@@ -359,11 +321,7 @@ static ssize_t _c_spi_read(struct spi_device *spi, u8 *buf, ssize_t size)
 	tx[4] = (compute_crc7(tx, 4) << 1) | 0x1;
 	tx[5] = 0xff;
 
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	spi_set_transfer(&xfer[0], tx, rx, 8);
-#else
-	spi_set_transfer(&xfer[0], tx, NULL, 8);
-#endif
 	spi_set_transfer(&xfer[1], NULL, buf, size);
 	spi_set_transfer(&xfer[2], NULL, &crc, sizeof(crc));
 
@@ -371,25 +329,16 @@ static ssize_t _c_spi_read(struct spi_device *spi, u8 *buf, ssize_t size)
 	spi_set_transfer(&xfer[3], &dummy, NULL, sizeof(dummy));
 	status = spi_sync_transfer(spi, xfer, ARRAY_SIZE(xfer));
 	if (status < 0) {
-		if (priv && priv->hdev && !NRC_PS_IS_ASLEEP(priv->hdev) &&
-		    !NRC_PS_IS_SLEEPING(priv->hdev)) {
-			ERR("reading spi failed(%zd).", status);
-		}
+		NRC_SPI_ERR(priv, "read failed(%zd)", status);
 		goto error_cleanup;
 	}
 
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	if (rx[7] != C_SPI_ACK) {
-		if (priv && priv->hdev && !NRC_PS_IS_ASLEEP(priv->hdev) &&
-		    !NRC_PS_IS_SLEEPING(priv->hdev)) {
-			WARN_ON_ONCE(1);
-			ERR("SPI ACK is invalid (PS state: %s)",
+		NRC_SPI_ERR(priv, "ACK invalid (PS state: %s)",
 			    NRC_PS_STATE_STR(priv->hdev));
-		}
 		status = -EIO;
 		goto error_cleanup;
 	}
-#endif
 
 	/* Copy data from aligned buffer back to original buffer if needed */
 	if (aligned_buf && aligned_buf_start) {
@@ -414,9 +363,7 @@ static ssize_t _c_spi_write(struct spi_device *spi, u8 *buf, ssize_t size)
 	};
 	u32 cmd, dummy = 0xffffffff;
 	u8 tx[8];
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	u8 rx[8];
-#endif
 	ssize_t status;
 	u8 *aligned_buf = NULL; // Declare aligned buffer pointer
 	u8 *aligned_buf_start = NULL;
@@ -451,11 +398,7 @@ static ssize_t _c_spi_write(struct spi_device *spi, u8 *buf, ssize_t size)
 	tx[4] = (compute_crc7(tx, 4) << 1) | 0x1;
 	tx[5] = 0xff;
 
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	spi_set_transfer(&xfer[0], tx, rx, 8);
-#else
-	spi_set_transfer(&xfer[0], tx, NULL, 8);
-#endif
 	spi_set_transfer(&xfer[1], buf, NULL, size);
 	spi_set_transfer(&xfer[2], &dummy, NULL, sizeof(dummy));
 	dummy = 0xffffffff;
@@ -463,25 +406,16 @@ static ssize_t _c_spi_write(struct spi_device *spi, u8 *buf, ssize_t size)
 
 	status = spi_sync_transfer(spi, xfer, ARRAY_SIZE(xfer));
 	if (status < 0) {
-		if (priv && priv->hdev && !NRC_PS_IS_ASLEEP(priv->hdev) &&
-		    !NRC_PS_IS_SLEEPING(priv->hdev)) {
-			ERR("writing spi failed(%zd).", status);
-		}
+		NRC_SPI_ERR(priv, "write failed(%zd)", status);
 		goto error_cleanup;
 	}
 
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	if (rx[7] != C_SPI_ACK) {
-		if (priv && priv->hdev && !NRC_PS_IS_ASLEEP(priv->hdev) &&
-		    !NRC_PS_IS_SLEEPING(priv->hdev)) {
-			WARN_ON_ONCE(1);
-			ERR("SPI ACK is invalid (PS state: %s)",
+		NRC_SPI_ERR(priv, "ACK invalid (PS state: %s)",
 			    NRC_PS_STATE_STR(priv->hdev));
-		}
 		status = -EIO;
 		goto error_cleanup;
 	}
-#endif
 
 	/* Free the aligned buffer if it was allocated */
 	if (aligned_buf) {
@@ -500,37 +434,42 @@ error_cleanup:
 
 /* ops structure removed - using direct function calls */
 
-int c_spi_read_regs(struct spi_device *spi, u8 addr, u8 *buf, ssize_t size)
+int nrc_cspi_read_regs(struct spi_device *spi, u8 addr, u8 *buf, ssize_t size)
 {
 	return _c_spi_read_regs(spi, addr, buf, size);
 }
 
-int c_spi_write_reg(struct spi_device *spi, u8 addr, u8 data)
+static int c_spi_write_reg(struct spi_device *spi, u8 addr, u8 data)
 {
 	return _c_spi_write_reg(spi, addr, data);
 }
 
-ssize_t c_spi_read(struct spi_device *spi, u8 *buf, ssize_t size)
+ssize_t nrc_cspi_read(struct spi_device *spi, u8 *buf, ssize_t size)
 {
 	return _c_spi_read(spi, buf, size);
 }
 
-ssize_t c_spi_write(struct spi_device *spi, u8 *buf, ssize_t size)
+ssize_t nrc_cspi_write(struct spi_device *spi, u8 *buf, ssize_t size)
 {
 	return _c_spi_write(spi, buf, size);
 }
 
 /**
- * c_spi_xmit - SPI write for TX data with dummy padding
+ * nrc_cspi_xmit - SPI write for TX data with dummy padding
+ * @spi: SPI device
+ * @buf: data to send
+ * @size: number of data bytes in @buf
  *
- * Unlike c_spi_write(), this function only sends @size bytes of actual data
+ * Unlike nrc_cspi_write(), this function only sends @size bytes of actual data
  * from @buf, then pads the remainder to slot boundary with dummy (0xFF) bytes.
  * This prevents OOB memory access when skb->len < nr_slot * slot_size,
  * which can cause panic on DMA page boundaries.
  *
  * Must NOT be used for FW download (ROM doesn't understand dummy padding).
+ *
+ * Return: @size on success, negative errno on failure.
  */
-ssize_t c_spi_xmit(struct spi_device *spi, u8 *buf, ssize_t size)
+ssize_t nrc_cspi_xmit(struct spi_device *spi, u8 *buf, ssize_t size)
 {
 	struct nrc_spi_priv *priv = dev_get_platdata(&spi->dev);
 	struct spi_transfer xfer[5] = {
@@ -538,9 +477,7 @@ ssize_t c_spi_xmit(struct spi_device *spi, u8 *buf, ssize_t size)
 	};
 	u32 cmd, dummy = 0xffffffff;
 	u8 tx[8];
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	u8 rx[8];
-#endif
 	ssize_t status;
 	ssize_t slot_size, remained;
 
@@ -558,11 +495,7 @@ ssize_t c_spi_xmit(struct spi_device *spi, u8 *buf, ssize_t size)
 	tx[4] = (compute_crc7(tx, 4) << 1) | 0x1;
 	tx[5] = 0xff;
 
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	spi_set_transfer(&xfer[0], tx, rx, 8);
-#else
-	spi_set_transfer(&xfer[0], tx, NULL, 8);
-#endif
 	spi_set_transfer(&xfer[1], buf, NULL, size);
 	spi_set_transfer(&xfer[2], priv->dummy_slot, NULL, remained);
 	spi_set_transfer(&xfer[3], &dummy, NULL, sizeof(dummy));
@@ -570,17 +503,12 @@ ssize_t c_spi_xmit(struct spi_device *spi, u8 *buf, ssize_t size)
 
 	status = spi_sync_transfer(spi, xfer, ARRAY_SIZE(xfer));
 	if (status < 0) {
-		if (priv && priv->hdev && !NRC_PS_IS_ASLEEP(priv->hdev) &&
-		    !NRC_PS_IS_SLEEPING(priv->hdev)) {
-			ERR("writing spi failed(%zd).", status);
-		}
+		NRC_SPI_ERR(priv, "write failed(%zd)", status);
 		return status;
 	}
 
-#ifndef CONFIG_SPI_HALF_DUPLEX
 	if (rx[7] != C_SPI_ACK) {
-		if (priv && priv->hdev && !NRC_PS_IS_ASLEEP(priv->hdev) &&
-		    !NRC_PS_IS_SLEEPING(priv->hdev)) {
+		if (spi_dev_awake(priv)) {
 			/*
 			 * SPI ACK desync is a known behavior during power state transitions
 			 * in deep sleep modes (TIM and NonTIM), where the host and target
@@ -588,28 +516,32 @@ ssize_t c_spi_xmit(struct spi_device *spi, u8 *buf, ssize_t size)
 			 * Both modes use the same 0xDC/FW-reload wake path.
 			 *
 			 * For deep sleep modes (TIM/NonTIM): Log as verbose to avoid console spam.
-			 * For other modes: Log as error with stack trace for investigation.
+			 * For other modes: Log as error.
 			 */
 			if (NRC_PS_IS_DEEPSLEEP(priv->hdev)) {
 				VBS_BUS("SPI ACK is invalid (rx[7]=0x%02x, PS state: %s) - deep sleep transition",
 					rx[7], NRC_PS_STATE_STR(priv->hdev));
 			} else {
-				WARN_ON_ONCE(1);
-				ERR("SPI ACK is invalid (rx[7]=0x%02x, PS state: %s)",
-				    rx[7], NRC_PS_STATE_STR(priv->hdev));
+				NRC_HIF_STAT_ERR(priv->hdev, spi_err,
+						 "SPI ACK invalid (rx[7]=0x%02x, PS %s)",
+						 rx[7],
+						 NRC_PS_STATE_STR(priv->hdev));
 			}
 		}
 		return -EIO;
 	}
-#endif
 
 	return size;
 }
 
 /**
  * spi_rx_skb - fetch a single hif packet from the target
+ * @spi: SPI device
+ * @priv: SPI private data
+ * @hdev: HIF device
+ *
+ * Return: the received skb, or NULL when nothing was received or on error.
  */
-
 static struct sk_buff *spi_rx_skb(struct spi_device *spi,
 				  struct nrc_spi_priv *priv,
 				  struct nrc_hif_device *hdev)
@@ -621,11 +553,7 @@ static struct sk_buff *spi_rx_skb(struct spi_device *spi,
 	u32 nr_slot;
 	int ret;
 	u32 second_length = 0;
-#ifdef CONFIG_TRX_BACKOFF
-	int backoff;
-#endif
 	static uint cnt1 = 0;
-	static uint cnt2 = 0;
 
 	/* Check if core module references are valid */
 	if (!spi_check_core_refs(priv, __func__)) {
@@ -640,12 +568,12 @@ static struct sk_buff *spi_rx_skb(struct spi_device *spi,
 		goto fail;
 	}
 
-	/* Don't call spi_update_status during WAKING - wait for FW_REQUEST IRQ first */
+	/* Don't call nrc_spi_update_status during WAKING - wait for FW_REQUEST IRQ first */
 	if (c_spi_num_slots(hdev, RX_SLOT) == 0 && !NRC_PS_IS_WAKING(hdev))
-		spi_update_status(hdev);
+		nrc_spi_update_status(hdev);
 
 	if (c_spi_num_slots(hdev, RX_SLOT) < hdev->max_slot_num) {
-		spi_enable_data_interrupt(spi, priv, "RX slot available");
+		nrc_spi_enable_data_interrupt(spi, priv, "RX slot available");
 	}
 
 	/* Wait until at least one rx slot is non-empty */
@@ -669,26 +597,18 @@ static struct sk_buff *spi_rx_skb(struct spi_device *spi,
 		goto fail;
 	}
 
-#ifdef CONFIG_TRX_BACKOFF
-	if (!hdev->ampdu_supported) {
-		backoff = atomic_inc_return(&priv->trx_backoff);
-
-		if ((backoff % 3) != 0) {
-			DBG_HIF_RX("rx-irq: trx_backoff=%d", backoff);
-			usleep_range(800, 1000);
-		}
-	}
-#endif
 	SLOT_SYNC_LOCK();
 
 	if (c_spi_num_slots(hdev, RX_SLOT) > 32) {
 		SLOT_SYNC_UNLOCK();
 		if (cnt1++ < 10) {
-			ERR("!!!!! garbage rx data");
-			spi_hif_reset_rx(hdev);
+			ERR("RX overflow: slot_count > 32, resetting");
+			nrc_spi_hif_reset_rx(hdev);
 		}
-		ERR("rxslot:(h=%d,t=%d)", hdev->slot[RX_SLOT].head,
-		    hdev->slot[RX_SLOT].tail);
+		/* repeats on every RX thread turn while the overflow lasts */
+		dev_err_ratelimited(hdev->dev, "%s: RX slot overflow: h=%d t=%d\n",
+				    __func__, hdev->slot[RX_SLOT].head,
+				    hdev->slot[RX_SLOT].tail);
 		goto fail;
 	}
 	cnt1 = 0;
@@ -711,12 +631,17 @@ static struct sk_buff *spi_rx_skb(struct spi_device *spi,
 		 hdev->slot[RX_SLOT].head, c_spi_num_slots(hdev, RX_SLOT),
 		 c_spi_num_slots(hdev, RX_SLOT) - 1, hdev->slot[RX_SLOT].count);
 	hdev->slot[RX_SLOT].tail++;
-	size = c_spi_read(spi, skb->data, hdev->slot[RX_SLOT].size);
+	size = nrc_cspi_read(spi, skb->data, hdev->slot[RX_SLOT].size);
 	SLOT_SYNC_UNLOCK();
 	if (size < 0) {
 		hdev->slot[RX_SLOT].tail--;
-		ERR("Failed to read first slot (ps=%s, drv=%s)",
-		    NRC_PS_STATE_STR(hdev), NRC_DRV_STATE_STR(hdev));
+		/* repeats on every RX thread turn while the target does not
+		 * answer; c_spi_read() already counted it in spi_err
+		 */
+		dev_err_ratelimited(hdev->dev,
+				    "%s: first slot read failed: ps=%s drv=%s\n",
+				    __func__, NRC_PS_STATE_STR(hdev),
+				    NRC_DRV_STATE_STR(hdev));
 		goto fail;
 	}
 
@@ -724,11 +649,16 @@ static struct sk_buff *spi_rx_skb(struct spi_device *spi,
 	hif = (void *)skb->data;
 
 	if (hif->type >= HIF_TYPE_MAX || hif->len == 0) {
-		ERR("rxslot:(h=%d,t=%d)", hdev->slot[RX_SLOT].head,
-		    hdev->slot[RX_SLOT].tail);
-		print_hex_dump(KERN_DEBUG, "rxskb ", DUMP_PREFIX_NONE, 16, 1,
-			       skb->data, 480, false);
-		spi_hif_reset_rx(hdev);
+		NRC_HIF_STAT_ERR(hdev, rx_hdr_err,
+				 "HIF RX header invalid: type %u len %u (h=%d,t=%d), dropped",
+				 hif->type, hif->len, hdev->slot[RX_SLOT].head,
+				 hdev->slot[RX_SLOT].tail);
+		if (nrc_debug_level >= NRC_DBG_LEVEL_DBG &&
+		    (CAT(HIF) & nrc_debug_mask))
+			print_hex_dump(KERN_DEBUG, "rxskb ", DUMP_PREFIX_NONE,
+				       16, 1, skb->data,
+				       hdev->slot[RX_SLOT].size, false);
+		nrc_spi_hif_reset_rx(hdev);
 		goto fail;
 	}
 	hif_type = hif->type;
@@ -737,6 +667,15 @@ static struct sk_buff *spi_rx_skb(struct spi_device *spi,
 	nr_slot =
 		DIV_ROUND_UP(sizeof(*hif) + hif->len, hdev->slot[RX_SLOT].size);
 
+	/* The target queues at most 32 slots; a longer packet is garbage */
+	if (nr_slot > 32 + 1) {
+		NRC_HIF_STAT_ERR(hdev, rx_hdr_err,
+				 "HIF RX length %u needs %u slots, dropped",
+				 hif->len, nr_slot);
+		nrc_spi_hif_reset_rx(hdev);
+		goto fail;
+	}
+
 	if (nr_slot >= hdev->max_slot_num) {
 		struct sk_buff *skb2 =
 			dev_alloc_skb(hdev->slot[RX_SLOT].size * (nr_slot + 1));
@@ -744,6 +683,7 @@ static struct sk_buff *spi_rx_skb(struct spi_device *spi,
 		if (!skb2) {
 			ERR("Failed to allocate larger RX SKB (nr_slot=%d)",
 			    nr_slot);
+			nrc_spi_hif_reset_rx(hdev);
 			goto fail;
 		}
 
@@ -762,7 +702,7 @@ static struct sk_buff *spi_rx_skb(struct spi_device *spi,
 		goto out;
 
 	if (c_spi_num_slots(hdev, RX_SLOT) < nr_slot)
-		spi_update_status(hdev);
+		nrc_spi_update_status(hdev);
 
 	/*
 	 * Wait until priv->nr_rx_slot >= nr_slot or 100ms.
@@ -810,21 +750,19 @@ static struct sk_buff *spi_rx_skb(struct spi_device *spi,
 	SLOT_SYNC_LOCK();
 	if (c_spi_num_slots(hdev, RX_SLOT) > 32) {
 		SLOT_SYNC_UNLOCK();
-		// if (cnt2++ < 10) {
-		// 	ERR("@@@@@@ garbage rx data");
-		// }
-		spi_hif_reset_rx(hdev);
+		nrc_spi_hif_reset_rx(hdev);
 		ERR_HIF("rxslot:(h=%d,t=%d)", hdev->slot[RX_SLOT].head,
 			hdev->slot[RX_SLOT].tail);
 		goto fail;
 	}
-	cnt2 = 0;
-	size = c_spi_read(spi, skb->data + hdev->slot[RX_SLOT].size,
-			  second_length);
+	size = nrc_cspi_read(spi, skb->data + hdev->slot[RX_SLOT].size,
+			     second_length);
 	SLOT_SYNC_UNLOCK();
 
 	if (size < 0) {
-		ERR_HIF("Failed to read second length");
+		/* as the first slot read: c_spi_read() counted it in spi_err */
+		dev_err_ratelimited(hdev->dev, "%s: second read failed: len=%u\n",
+				    __func__, second_length);
 		goto fail;
 	}
 
@@ -840,18 +778,18 @@ fail:
 }
 
 /* Use this function in other function */
-int spi_read_sys_reg(struct spi_device *spi, struct spi_sys_reg *sys)
+int nrc_spi_read_sys_reg(struct spi_device *spi, struct spi_sys_reg *sys)
 {
 	struct nrc_spi_priv *priv = spi_get_drvdata(spi);
 	int ret;
 
-	ret = c_spi_read_regs(spi, C_SPI_SYS_REG, (void *)sys,
-			      sizeof(struct spi_sys_reg));
+	ret = nrc_cspi_read_regs(spi, C_SPI_SYS_REG, (void *)sys,
+				 sizeof(struct spi_sys_reg));
 
 	if (ret) {
 		/* Expected while polling for readiness after a reset. */
 		if (!priv || !priv->boot_poll)
-			ERR("Fail to c_spi_read_regs");
+			ERR("Fail to nrc_cspi_read_regs");
 		return -1;
 	}
 
@@ -864,12 +802,12 @@ int spi_read_sys_reg(struct spi_device *spi, struct spi_sys_reg *sys)
 }
 
 /*
- * spi_hif_wait_rom_boot - Bounded poll for target readiness after a reset,
+ * nrc_spi_hif_wait_rom_boot - Bounded poll for target readiness after a reset,
  * instead of a fixed delay. @need_boot also requires the ROM bootloader
  * (sw_id == SW_MAGIC_FOR_BOOT), e.g. before FW download. Return 0/-ETIMEDOUT.
  */
-int spi_hif_wait_rom_boot(struct spi_device *spi, struct spi_sys_reg *sys,
-			  unsigned int timeout_ms, bool need_boot)
+int nrc_spi_hif_wait_rom_boot(struct spi_device *spi, struct spi_sys_reg *sys,
+			      unsigned int timeout_ms, bool need_boot)
 {
 	struct nrc_spi_priv *priv = spi_get_drvdata(spi);
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
@@ -879,8 +817,14 @@ int spi_hif_wait_rom_boot(struct spi_device *spi, struct spi_sys_reg *sys,
 	if (priv)
 		priv->boot_poll = true;
 
+	/*
+	 * Sample readiness before the deadline on every iteration. A do/while
+	 * that tests the deadline after the sleep can return -ETIMEDOUT when
+	 * the sleep was preempted past it, even though the target had already
+	 * become ready in the meantime.
+	 */
 	for (;;) {
-		if (spi_read_sys_reg(spi, sys) == 0 &&
+		if (nrc_spi_read_sys_reg(spi, sys) == 0 &&
 		    (!need_boot || sys->sw_id == SW_MAGIC_FOR_BOOT)) {
 			ret = 0;
 			break;
@@ -913,143 +857,30 @@ void nrc_spi_free_irq(struct nrc_spi_priv *priv)
 	priv->irq_dev_id = NULL;
 }
 
+/*
+ * Stop the rx and polling threads (shared by the stop and remove paths).
+ * Both loop until kthread_should_stop(), so the task is still there to stop.
+ */
+void nrc_spi_stop_threads(struct nrc_spi_priv *priv)
+{
+	if (priv->polling_kthread) {
+		kthread_stop(priv->polling_kthread);
+		priv->polling_kthread = NULL;
+	}
+
+	/* No unpark first: kthread_stop() sets the stop flag and then unparks,
+	 * so a parked rx thread exits without another pass over the chip */
+	if (priv->kthread) {
+		kthread_stop(priv->kthread);
+		priv->kthread = NULL;
+	}
+}
+
 /* Credit queue management moved to HAL module */
 
 /**
- * spi_loopback - fetch a single hif packet from the target
- *					and send it back
- */
-
-static unsigned long get_tod_usec(void)
-{
-	return (unsigned long)ktime_to_us(ktime_get());
-}
-
-static int spi_loopback(struct nrc_hif_device *hdev, struct spi_device *spi,
-			struct nrc_spi_priv *priv, int lb_cnt)
-{
-	struct sk_buff *skb;
-	ssize_t size;
-	u32 nr_slot;
-	u32 second_length = 0;
-	int ret = 0;
-	unsigned long t1, t2;
-	struct hif *hif;
-
-	if (priv->loopback_total_cnt == 0) {
-		priv->loopback_last_jiffies = jiffies;
-		priv->loopback_read_usec = 0;
-		priv->loopback_write_usec = 0;
-		priv->loopback_measure_cnt = 0;
-	}
-
-	skb = dev_alloc_skb(hdev->slot[RX_SLOT].size * lb_cnt);
-	if (!skb) {
-		ERR("Failed to allocate credit skb");
-		goto end;
-	}
-
-	t1 = get_tod_usec();
-
-	/* Wait until at least one rx slot is non-empty */
-	ret = wait_event_interruptible(
-		priv->rx_wait, (c_spi_num_slots(hdev, RX_SLOT) >= lb_cnt ||
-				kthread_should_stop()));
-
-	if (ret < 0)
-		goto end;
-
-	if (kthread_should_stop())
-		goto end;
-
-	DBG_SLOT("RX TAIL: %d -> %d (HEAD=%d, readable=%d->%d/%d)",
-		 hdev->slot[RX_SLOT].tail, hdev->slot[RX_SLOT].tail + 1,
-		 hdev->slot[RX_SLOT].head, c_spi_num_slots(hdev, RX_SLOT),
-		 c_spi_num_slots(hdev, RX_SLOT) - 1, hdev->slot[RX_SLOT].count);
-	hdev->slot[RX_SLOT].tail++;
-	size = c_spi_read(spi, skb->data, hdev->slot[RX_SLOT].size + 4);
-	if (size < 0) {
-		hdev->slot[RX_SLOT].tail--;
-		goto end;
-	}
-
-	hif = (void *)skb->data;
-
-	nr_slot =
-		DIV_ROUND_UP(sizeof(*hif) + hif->len, hdev->slot[RX_SLOT].size);
-
-	t2 = get_tod_usec();
-
-	if (t2 > t1)
-		priv->loopback_read_usec += (t2 - t1);
-
-	t1 = get_tod_usec();
-
-	nr_slot--;
-	if (nr_slot == 0)
-		goto loopback_tx;
-
-	DBG_SLOT("RX TAIL: %d -> %d (HEAD=%d, readable=%d->%d/%d)",
-		 hdev->slot[RX_SLOT].tail, hdev->slot[RX_SLOT].tail + nr_slot,
-		 hdev->slot[RX_SLOT].head, c_spi_num_slots(hdev, RX_SLOT),
-		 c_spi_num_slots(hdev, RX_SLOT) - nr_slot,
-		 hdev->slot[RX_SLOT].count);
-	hdev->slot[RX_SLOT].tail += nr_slot;
-	second_length = hif->len + sizeof(*hif) - hdev->slot[RX_SLOT].size;
-	/* README: align with 4bytes dummy data */
-	second_length = (second_length + 4) & 0xFFFFFFFC;
-	size = c_spi_read(spi, skb->data + hdev->slot[RX_SLOT].size,
-			  second_length);
-
-loopback_tx:
-	schedule_delayed_work(&priv->work, msecs_to_jiffies(5));
-	ret = wait_event_interruptible(
-		priv->tx_wait, c_spi_num_slots(hdev, TX_SLOT) >= lb_cnt);
-	if (ret < 0)
-		goto end;
-
-	cancel_delayed_work_sync(&priv->work);
-	hdev->slot[TX_SLOT].tail += lb_cnt;
-
-	ret = c_spi_xmit(priv->spi, skb->data, skb->len);
-	if (ret < 0)
-		goto end;
-
-	t2 = get_tod_usec();
-
-	if (t2 > t1)
-		priv->loopback_write_usec += (t2 - t1);
-
-	dev_kfree_skb(skb);
-	priv->loopback_total_cnt += ((hdev->slot[TX_SLOT].size * lb_cnt) * 2);
-	priv->loopback_measure_cnt++;
-	if (time_after(jiffies, (priv->loopback_last_jiffies +
-				 msecs_to_jiffies(1000)))) {
-		unsigned long kilo_bits;
-
-		kilo_bits =
-			((priv->loopback_total_cnt - priv->loopback_prev_cnt) *
-			 8);
-		kilo_bits = (kilo_bits / 1024);
-		priv->loopback_read_usec /= priv->loopback_measure_cnt;
-		priv->loopback_write_usec /= priv->loopback_measure_cnt;
-		DBG_HIF("loopback: throughput=%d kbps @ %d Hz", kilo_bits,
-			spi->max_speed_hz);
-
-		priv->loopback_last_jiffies = jiffies;
-		priv->loopback_prev_cnt = priv->loopback_total_cnt;
-		priv->loopback_measure_cnt = 0;
-	}
-end:
-	if (skb)
-		dev_kfree_skb(skb);
-
-	return ret;
-}
-
-/**
  * spi_forward_rx_packet() - Forward RX packet to HAL layer
- * @priv: SPI private structure
+ * @hdev: HIF device
  * @skb: Socket buffer containing the packet
  * @caller: Caller function name for debugging
  *
@@ -1077,27 +908,20 @@ static inline void spi_forward_rx_packet(struct nrc_hif_device *hdev,
 }
 
 /**
- * spi_rx_thread
+ * nrc_spi_rx_thread - SPI RX kthread
+ * @data: HIF device (struct nrc_hif_device *)
  *
+ * Return: 0 when the thread stops.
  */
-int spi_rx_thread(void *data)
+int nrc_spi_rx_thread(void *data)
 {
 	struct nrc_hif_device *hdev = data;
 	struct nrc_spi_priv *priv = nrc_spi_get_priv();
 	struct spi_device *spi = nrc_spi_get_device();
 	struct sk_buff *skb;
 	struct hif *hif;
-	int ret;
 
 	while (!kthread_should_stop()) {
-		if (hdev->params->loopback) {
-			ret = spi_loopback(hdev, spi, priv,
-					   hdev->params->lb_count);
-			if (ret <= 0)
-				ERR("loopback error: %d", ret);
-			continue;
-		}
-
 		if (!kthread_should_park()) {
 			skb = spi_rx_skb(spi, priv, hdev);
 			if (!skb)
@@ -1117,7 +941,7 @@ int spi_rx_thread(void *data)
 			/* Forward packet to HAL via callback chain */
 			spi_forward_rx_packet(hdev, skb, __func__);
 		} else {
-			// DBG_HIF("[RX] spi_rx_thread parked.");
+			// DBG_HIF("[RX] nrc_spi_rx_thread parked.");
 			atomic_set(&priv->rx_thread_parked, 1);
 			kthread_parkme();
 			atomic_set(&priv->rx_thread_parked, 0);
@@ -1133,32 +957,32 @@ int spi_rx_thread(void *data)
 /**
  * spi_eirq_status_str - Convert EIRQ status to text representation
  * @status: EIRQ status value
+ * @buf: caller's buffer for the text
+ * @size: size of @buf
  *
  * Returns: String representation of EIRQ status bits
  */
-static const char *spi_eirq_status_str(u8 status)
+static const char *spi_eirq_status_str(u8 status, char *buf, size_t size)
 {
-	static char buf[32];
-	char *p = buf;
 	int len = 0;
 
 	/* Build compact string with active bits */
 	if (status & EIRQ_STATUS_DEVICE_SLEEP)
-		len += snprintf(p + len, sizeof(buf) - len, "SLEEP ");
+		len += scnprintf(buf + len, size - len, "SLEEP ");
 	if (status & EIRQ_STATUS_DEVICE_READY)
-		len += snprintf(p + len, sizeof(buf) - len, "READY ");
+		len += scnprintf(buf + len, size - len, "READY ");
 	if (status & EIRQ_STATUS_RXQUE_EIRQ)
-		len += snprintf(p + len, sizeof(buf) - len, "RX ");
+		len += scnprintf(buf + len, size - len, "RX ");
 	if (status & EIRQ_STATUS_TXQUE_EIRQ)
-		len += snprintf(p + len, sizeof(buf) - len, "TX ");
+		len += scnprintf(buf + len, size - len, "TX ");
 	if (status == EIRQ_STATUS_DEVICE_ROM)
-		len += snprintf(p + len, sizeof(buf) - len, "ROM ");
+		len += scnprintf(buf + len, size - len, "ROM ");
 
 	/* Remove trailing space */
 	if (len > 0 && buf[len - 1] == ' ')
 		buf[len - 1] = '\0';
 	else if (len == 0)
-		snprintf(buf, sizeof(buf), "NONE");
+		snprintf(buf, size, "NONE");
 
 	return buf;
 }
@@ -1183,12 +1007,13 @@ static const char *spi_eirq_mode_str(u8 mode)
 /**
  * spi_target_noti_str - Convert target notification msg[3] to text
  * @msg3: msg[3] value (can be bitmask of multiple notifications)
+ * @buf: caller's buffer for the text
+ * @size: size of @buf
  *
  * Returns: String representation of all set notification bits
  */
-static const char *spi_target_noti_str(u32 msg3)
+static const char *spi_target_noti_str(u32 msg3, char *buf, size_t size)
 {
-	static char buf[128];
 	int len = 0;
 
 	if (msg3 == 0)
@@ -1196,62 +1021,56 @@ static const char *spi_target_noti_str(u32 msg3)
 
 	/* Check each known notification bit/value */
 	if ((msg3 & 0xFFFF) == TARGET_NOTI_REQUEST_FW_DOWNLOAD)
-		len += snprintf(buf + len, sizeof(buf) - len, "FW_DOWNLOAD ");
+		len += scnprintf(buf + len, size - len, "FW_DOWNLOAD ");
 	if ((msg3 & 0xFFFF) == TARGET_NOTI_FW_READY_FROM_PS)
-		len += snprintf(buf + len, sizeof(buf) - len, "FW_READY_PS ");
+		len += scnprintf(buf + len, size - len, "FW_READY_PS ");
 	if ((msg3 & 0xFFFF) == TARGET_NOTI_FAILED_TO_ENTER_PS)
-		len += snprintf(buf + len, sizeof(buf) - len, "FAIL_ENTER_PS ");
+		len += scnprintf(buf + len, size - len, "FAIL_ENTER_PS ");
 	if ((msg3 & 0xFFFF) == TARGET_NOTI_FW_ENTER_TO_PS)
-		len += snprintf(buf + len, sizeof(buf) - len, "FW_ENTER_PS ");
+		len += scnprintf(buf + len, size - len, "FW_ENTER_PS ");
 	if ((msg3 & 0xFFFF) == TARGET_NOTI_FW_READY_FROM_WDT)
-		len += snprintf(buf + len, sizeof(buf) - len, "FW_READY_WDT ");
+		len += scnprintf(buf + len, size - len, "FW_READY_WDT ");
 	if ((msg3 & 0xFFFF) == TARGET_NOTI_BEACON_UPDATED)
-		len += snprintf(buf + len, sizeof(buf) - len, "BEACON_UPD ");
+		len += scnprintf(buf + len, size - len, "BEACON_UPD ");
 
 	/* Show upper 16 bits if present */
 	if ((msg3 >> 16) != 0)
-		len += snprintf(buf + len, sizeof(buf) - len, "[upper:0x%04X] ",
+		len += scnprintf(buf + len, size - len, "[upper:0x%04X] ",
 				(msg3 >> 16));
 
 	/* Remove trailing space */
 	if (len > 0 && buf[len - 1] == ' ')
 		buf[len - 1] = '\0';
 	else if (len == 0)
-		snprintf(buf, sizeof(buf), "?");
+		snprintf(buf, size, "?");
 
 	return buf;
 }
 
-int spi_read_status(struct spi_device *spi)
-{
-	struct spi_status_reg status;
-	int ret;
-	//struct spi_status_reg *priv = &status;
-
-	ret = c_spi_read_regs(spi, C_SPI_EIRQ_MODE, (void *)&status,
-			      sizeof(status));
-	if (ret == 0) {
-		VBS_BUS("st:%02x md:%02x en:%02x msg3:%08X", status.eirq.status,
-			status.eirq.mode, status.eirq.enable, status.msg[3]);
-	}
-	//spi_print_status(priv);
-
-	return ret;
-}
-
 /**
- * spi_reset_slots - Reset SPI RX and TX slot pointers to initial state
+ * nrc_spi_reset_slots - Reset SPI RX and TX slot pointers to initial state
  * @hdev: NRC HIF device
  */
-void spi_reset_slots(struct nrc_hif_device *hdev)
+void nrc_spi_reset_slots(struct nrc_hif_device *hdev)
 {
 	if (!hdev)
 		return;
 
 	/* Reset SPI pointers as target HW pointers are reset after sleep/reset */
 	hdev->slot[RX_SLOT].tail = hdev->slot[RX_SLOT].head = 0;
-	hdev->slot[TX_SLOT].tail = -1; /* WIM is first TX */
-	hdev->slot[TX_SLOT].head = 32;
+	/* tail must be 0-based to match the FW's RX head/report, which is a 0-based
+	 * count of armed RX buffers. The old -1 ("WIM is first TX") bootstrap value
+	 * left a permanent +1 over-credit (host avail = head - tail = armed + 1),
+	 * which over-sends one chunk into an unarmed slot once the RX buffer pool
+	 * runs low -> dropped chunk -> FW reassembly desync. */
+	hdev->slot[TX_SLOT].tail = 0;
+	hdev->slot[TX_SLOT].head = TX_SLOT_NUM_MAX;
+	/* Seed the FW armed-slot count to the initial credit so the c_spi_avail_slots
+	 * gate does not block the first TX before the first status read; it is
+	 * overwritten with the FW's real RX-FIFO count on the next
+	 * nrc_spi_update_status().
+	 */
+	hdev->slot[TX_SLOT].count = TX_SLOT_NUM_MAX;
 
 	VBS_PS("SPI slots reset to initial state");
 }
@@ -1263,11 +1082,12 @@ void spi_reset_slots(struct nrc_hif_device *hdev)
  * @priv: SPI private data
  * @status: Status register data
  * @debug: Debug structure
+ * @pending_event: event to deliver after the caller drops SLOT_SYNC_LOCK
  *
  * Returns: 0 to continue with normal processing, 1 to skip slot/credit updates
  *
  * NOTE: This function must NOT call nrc_spi_trigger_event() directly while
- * SLOT_SYNC_LOCK is held by the caller (spi_update_status). Doing so causes
+ * SLOT_SYNC_LOCK is held by the caller (nrc_spi_update_status). Doing so causes
  * a recursive deadlock: the callback chain (fw_reload → fw_download →
  * spi_hif_wait_rxq_slot) tries to re-acquire the same mutex.
  * Use @pending_event to defer event delivery until after the lock is released.
@@ -1328,17 +1148,33 @@ static int spi_process_device_status(struct nrc_hif_device *hdev,
 		 * WDT sequence on target (nrc_ps_force_eirq_and_wait):
 		 * 1. Target raises GPIO30 (EIRQ) to wake host
 		 * 2. Target waits for host to set RegHIF_DEVICE_HST_STATS & BIT1
-		 * 3. Host must call c_spi_enable_irq to set this bit
+		 * 3. Host must call nrc_cspi_enable_irq to set this bit
 		 * 4. Then target calls system_notify_host_msg(WDT_EXPIRED)
 		 *
 		 * If we don't enable IRQ here, target keeps retrying ("RETRY EIRQ")
 		 * and never sends the WDT_EXPIRED notification.
+		 *
+		 * NOTE: If firmware hard-crashed (WDT fired without graceful handler),
+		 * the ROM bootloader does not implement SPI write ACK. These calls
+		 * will fail quietly (in_rom_mode_recovery logs them verbose and
+		 * keeps them out of spi_err).
+		 * rom_mode_write_failed is set in _c_spi_write_reg on any such failure.
 		 */
-		c_spi_enable_irq(spi, false,
-				 CSPI_EIRQ_A_ENABLE); /* cleanup shadow reg */
-		c_spi_enable_irq(spi, true, CSPI_EIRQ_A_ENABLE);
+		priv->rom_mode_write_failed = false;
+		priv->in_rom_mode_recovery = true;
+		nrc_cspi_enable_irq(spi, false,
+				    CSPI_EIRQ_A_ENABLE); /* cleanup shadow reg */
+		nrc_cspi_enable_irq(spi, true, CSPI_EIRQ_A_ENABLE);
+		priv->in_rom_mode_recovery = false;
 		/* A_ENABLE includes S_ENABLE bit — sync throttle flag */
 		priv->data_irq_disabled = false;
+
+		/* status 0 is routine while awake; only the wake path is of interest */
+		if (!NRC_PS_IS_AWAKE(hdev))
+			DBG_PS("EIRQ in ROM state: msg3=%08X rxq=%02x write_failed=%d ps=%s",
+			       status->msg[3], status->rxq_status[1],
+			       priv->rom_mode_write_failed,
+			       NRC_PS_STATE_STR(hdev));
 
 		if ((status->msg[3] & 0xFFFF) == TARGET_NOTI_WDT_EXPIRED) {
 			WARN_HIF("WDT expired: msg=0x%X status=0x%X",
@@ -1360,13 +1196,58 @@ static int spi_process_device_status(struct nrc_hif_device *hdev,
 			/* don't update slot and credit */
 			return 1; /* skip updates */
 		}
-		return 0; /* continue with normal update */
+
+		/*
+		 * ROM mode with unrecognized notification — two possible scenarios:
+		 *
+		 * A. Transient race (firmware actually running, not in ROM):
+		 *    During firmware boot, status=0x00 can appear briefly due to a
+		 *    race between firmware writing msg[3] and DEVICE_READY. In this
+		 *    case nrc_cspi_enable_irq SUCCEEDS (firmware can ACK writes), so
+		 *    slot values are sane. Safe to continue with normal slot update.
+		 *
+		 * B. Hard WDT crash (firmware crashed, ROM bootloader running):
+		 *    ROM bootloader cannot ACK SPI writes, so nrc_cspi_enable_irq fails
+		 *    (rom_mode_write_failed=true). Device head registers are reset to
+		 *    their initial values while host tail pointers reflect past ops.
+		 *    Slot update would produce gap >33 and trigger the cascade of
+		 *    HIF reset → WIM timeouts → recovery loop × 109.
+		 *    Must skip slot update and trigger firmware reload.
+		 */
+		if (priv->rom_mode_write_failed) {
+			WARN_HIF("ROM mode: SPI write ACK failed (write_failed=1, msg=0x%08X, drv=%s) — firmware crashed, triggering reload",
+				 status->msg[3], NRC_DRV_STATE_STR(hdev));
+			pending_event->type = NRC_BACKEND_EVT_TARGET_NOTI_REQUEST_FW_DOWNLOAD;
+			return 1; /* skip slot update — prevent cascade */
+		}
+
+		/*
+		 * nrc_cspi_enable_irq succeeded (or was skipped via shadow dedup):
+		 * firmware is likely alive, this is a transient race condition.
+		 * Allow slot update to proceed normally.
+		 */
+		VBS_HIF("ROM mode transient (write_failed=0, msg=0x%08X, drv=%s) — slot update allowed",
+			status->msg[3], NRC_DRV_STATE_STR(hdev));
+		return 0; /* continue with normal slot/credit update */
 	}
 
 DEVICE_READY:
 	/* Device Ready after FW download, WDT Reset, or Deep sleep */
 	if (status->eirq.status & EIRQ_STATUS_DEVICE_READY) {
 		target_noti = status->msg[3] & 0xffff;
+
+		/*
+		 * A wake (0xDC: FW download request - deep sleep wake, also boot
+		 * and FW reload; 0xEC: FW ready) keeps the system out of suspend
+		 * until it is served. Each step of a wake comes within
+		 * NRC_PS_WAKE_STEP_MS (the core's wake watchdog) and renews the
+		 * hold; the hold ends on its own, so no path has to release it.
+		 * Without a wakeup source on the device (only ANDROID builds
+		 * register one) it does nothing.
+		 */
+		if (target_noti == TARGET_NOTI_REQUEST_FW_DOWNLOAD ||
+		    target_noti == TARGET_NOTI_FW_READY_FROM_PS)
+			pm_wakeup_event(&spi->dev, NRC_PS_WAKE_STEP_MS);
 
 		/*
 		 * Unpark RX thread when device is fully ready, BUT:
@@ -1413,11 +1294,11 @@ DEVICE_READY:
 			 * 4. WIM cleanup
 			 * 5. Forward to frontend for connection_loss if needed
 			 */
-			WARN_HIF("TARGET_NOTI_WDT_EXPIRED - target rebooting");
+			ERR_HIF("FW CRASH: WDT expired, target rebooting");
 			break;
 		case TARGET_NOTI_FW_READY_FROM_PS:
-			spi_reset_slots(hdev);
-			spi_hif_rx_thread_resume(hdev);
+			nrc_spi_reset_slots(hdev);
+			nrc_spi_hif_rx_thread_resume(hdev);
 			/* IRQ handler already logged FW_READY_FROM_PS */
 			return 0; /* continue with normal update */
 		case TARGET_NOTI_FAILED_TO_ENTER_PS:
@@ -1431,8 +1312,8 @@ DEVICE_READY:
 			 * 3. Set drv_state = RUNNING
 			 * 4. Forward to frontend for ieee80211_restart_hw
 			 */
-			spi_reset_slots(hdev);
-			spi_hif_rx_thread_resume(hdev);
+			nrc_spi_reset_slots(hdev);
+			nrc_spi_hif_rx_thread_resume(hdev);
 			DBG_STATE(
 				"FW ready from WDT - RX thread resumed and pointers reset");
 			return 0; /* continue with normal update */
@@ -1441,14 +1322,12 @@ DEVICE_READY:
 			 * FW enters to sleep silently
 			 */
 			/* notify target int is received */
-			c_spi_enable_irq(
-				spi, true,
-				CSPI_EIRQ_A_ENABLE); /* cleanup shadow reg */
-			c_spi_enable_irq(spi, false, CSPI_EIRQ_A_ENABLE);
+			/* cleanup shadow reg */
+			nrc_cspi_enable_irq(spi, true, CSPI_EIRQ_A_ENABLE);
+			nrc_cspi_enable_irq(spi, false, CSPI_EIRQ_A_ENABLE);
 			/* A_ENABLE includes S_ENABLE bit — sync throttle flag */
 			priv->data_irq_disabled = true;
 			/* FW entered PS - keep fw.state as ACTIVE (FW still running) */
-			/* Note: Android PM (pm_relax) is handled in core module PS state machine */
 			DBG_PS("Wake-up by FW_ENTER_TO_PS");
 			break;
 		}
@@ -1554,12 +1433,7 @@ static void spi_update_credits(struct spi_device *spi,
 			break;
 		}
 
-		if (hdev->credit.front[i] >= hdev->credit.rear[i]) {
-			room = hdev->credit.front[i] - hdev->credit.rear[i];
-		} else {
-			room = (255 - hdev->credit.rear[i]) +
-			       hdev->credit.front[i];
-		}
+		room = (u8)(hdev->credit.front[i] - hdev->credit.rear[i]);
 
 		room = min(hdev->credit.credit_max[i], room);
 		cr->v.ac[i] = hdev->credit.credit_max[i] - room;
@@ -1576,25 +1450,25 @@ static void spi_update_credits(struct spi_device *spi,
 }
 
 /**
- * spi_enable_data_interrupt - Enable SPI data-ready interrupts
+ * nrc_spi_enable_data_interrupt - Enable SPI data-ready interrupts
  * @spi: SPI device
  * @priv: SPI private data
  * @reason: Reason for enabling (for logging)
  *
  * Always re-asserts the S IRQ enable bit in HW (actual SPI write is
- * deduplicated by the shadow register inside c_spi_enable_irq).
+ * deduplicated by the shadow register inside nrc_cspi_enable_irq).
  * Log is emitted only on state transitions (disabled→enabled) to
  * avoid spam. Repeated calls act as a safety net in case HW state
  * drifts out of sync with the flag.
  */
-void spi_enable_data_interrupt(struct spi_device *spi,
-			       struct nrc_spi_priv *priv, const char *reason)
+void nrc_spi_enable_data_interrupt(struct spi_device *spi,
+				   struct nrc_spi_priv *priv, const char *reason)
 {
 	if (!spi || !priv)
 		return;
 
 	/* Always re-assert HW bit; shadow register deduplicates the SPI write */
-	c_spi_enable_irq(spi, true, CSPI_EIRQ_S_ENABLE);
+	nrc_cspi_enable_irq(spi, true, CSPI_EIRQ_S_ENABLE);
 
 	if (priv->data_irq_disabled) {
 		VBS_IRQ("IRQ: Enable data interrupt (reason: %s)", reason);
@@ -1610,14 +1484,14 @@ void spi_enable_data_interrupt(struct spi_device *spi,
  *
  * Always writes to HW. Log emitted only on state transitions.
  */
-void spi_disable_data_interrupt(struct spi_device *spi,
-				struct nrc_spi_priv *priv, const char *reason)
+static void spi_disable_data_interrupt(struct spi_device *spi,
+				       struct nrc_spi_priv *priv, const char *reason)
 {
 	if (!spi || !priv)
 		return;
 
 	/* Always write HW bit; shadow register deduplicates the SPI write */
-	c_spi_enable_irq(spi, false, CSPI_EIRQ_S_ENABLE);
+	nrc_cspi_enable_irq(spi, false, CSPI_EIRQ_S_ENABLE);
 
 	if (!priv->data_irq_disabled) {
 		VBS_IRQ("IRQ: Disable data interrupt (reason: %s)", reason);
@@ -1656,44 +1530,42 @@ static void spi_optimize_irq_frequency(struct spi_device *spi,
 		spi_disable_data_interrupt(spi, priv,
 					   "slots full (throttling)");
 	else if (!throttle && priv->data_irq_disabled)
-		spi_enable_data_interrupt(spi, priv,
-					  "slots drained (re-enable)");
+		nrc_spi_enable_data_interrupt(spi, priv,
+					      "slots drained (re-enable)");
 }
 
 /**
- * spi_debug_flow_control - Log slot and credit state when flow control debug is enabled
+ * spi_debug_flow_control - Trace slot and credit state (VBS, SLOT/CREDIT categories)
  * @hdev: NRC HIF device
  */
 static void spi_debug_flow_control(struct nrc_hif_device *hdev)
 {
 	int ac;
 
-	if (!hdev->params->dbg_flow_control)
-		return;
-
-	DBG_SLOT("RX slot: t_snt=%d h_rcv=%d diff=%d", hdev->slot[RX_SLOT].head,
+	VBS_SLOT("RX slot: t_snt=%d h_rcv=%d diff=%d", hdev->slot[RX_SLOT].head,
 		 hdev->slot[RX_SLOT].tail,
 		 hdev->slot[RX_SLOT].head - hdev->slot[RX_SLOT].tail);
 
-	DBG_SLOT("TX slot: t_rdy=%d h_snt=%d diff=%d", hdev->slot[TX_SLOT].head,
+	VBS_SLOT("TX slot: t_rdy=%d h_snt=%d diff=%d", hdev->slot[TX_SLOT].head,
 		 hdev->slot[TX_SLOT].tail,
 		 hdev->slot[TX_SLOT].head - hdev->slot[TX_SLOT].tail);
 
 	for (ac = 0; ac < hdev->hw_queues; ac++) {
-		DBG_CREDIT("AC%d: h_snt=%d t_rcv=%d credit=%d pend=%d", ac,
+		VBS_CREDIT("AC%d: h_snt=%d t_rcv=%d credit=%d pend=%d", ac,
 			   hdev->credit.front[ac], hdev->credit.rear[ac],
-			   hdev->credit.tx_credit[ac],
-			   hdev->credit.tx_pend[ac]);
+			   atomic_read(&hdev->credit.tx_credit[ac]),
+			   atomic_read(&hdev->credit.tx_pend[ac]));
 	}
 }
 
-int spi_update_status(struct nrc_hif_device *hdev)
+int nrc_spi_update_status(struct nrc_hif_device *hdev)
 {
 	struct spi_device *spi = nrc_spi_get_device();
 	struct nrc_spi_priv *priv = spi_get_drvdata(spi);
 	struct spi_status_reg *status = &priv->hw.status;
 	struct nrc_debug *debug;
 	struct nrc_spi_event_data pending_event;
+	char st_buf[32], noti_buf[128];	/* log text only */
 	bool need_tx_reset = false;
 	bool need_rx_reset = false;
 	int ret;
@@ -1710,25 +1582,38 @@ int spi_update_status(struct nrc_hif_device *hdev)
 	 */
 
 	SLOT_SYNC_LOCK();
-	ret = c_spi_read_regs(spi, C_SPI_EIRQ_MODE, (void *)status,
-			      sizeof(*status));
+	ret = nrc_cspi_read_regs(spi, C_SPI_EIRQ_MODE, (void *)status,
+				 sizeof(*status));
 	if (ret < 0) {
 		SLOT_SYNC_UNLOCK();
 		return ret;
 	}
 
 	VBS_BUS("EIRQ st:%02x(%s) md:%s en:%02x msg3:%08X(%s)",
-		status->eirq.status, spi_eirq_status_str(status->eirq.status),
+		status->eirq.status,
+		spi_eirq_status_str(status->eirq.status, st_buf, sizeof(st_buf)),
 		spi_eirq_mode_str(status->eirq.mode), status->eirq.enable,
-		status->msg[3], spi_target_noti_str(status->msg[3]));
+		status->msg[3],
+		spi_target_noti_str(status->msg[3], noti_buf, sizeof(noti_buf)));
 
 	/* Process device status and check if we should skip slot/credit updates.
 	 * IMPORTANT: spi_process_device_status must NOT call nrc_spi_trigger_event
 	 * while we hold SLOT_SYNC_LOCK. pending_event is set instead, and triggered
 	 * below after the lock is released to prevent recursive mutex deadlock. */
 	memset(&pending_event, 0, sizeof(pending_event));
-	if (spi_process_device_status(hdev, spi, priv, status, debug,
-				      &pending_event)) {
+	ret = spi_process_device_status(hdev, spi, priv, status, debug,
+					&pending_event);
+	if (pending_event.type != 0)
+		DBG_PS("noti %s: st=%02x(%s) en=%02x rxq=%02x msg3=%08X ps=%s drv=%s",
+		       spi_target_noti_str(status->msg[3], noti_buf,
+					   sizeof(noti_buf)),
+		       status->eirq.status,
+		       spi_eirq_status_str(status->eirq.status, st_buf,
+					   sizeof(st_buf)),
+		       status->eirq.enable, status->rxq_status[1],
+		       status->msg[3], NRC_PS_STATE_STR(hdev),
+		       NRC_DRV_STATE_STR(hdev));
+	if (ret) {
 		SLOT_SYNC_UNLOCK();
 		if (pending_event.type != 0)
 			nrc_spi_trigger_event(&pending_event);
@@ -1738,12 +1623,12 @@ int spi_update_status(struct nrc_hif_device *hdev)
 	/*
 	 * Skip slot/credit update during SLEEPING or SLEEP state.
 	 * While the FW is shutting down the SPI bus for deep sleep, a racing
-	 * IRQ can call spi_update_status() and read garbage head/tail values,
+	 * IRQ can call nrc_spi_update_status() and read garbage head/tail values,
 	 * triggering false desync warnings. Slot counts are irrelevant while TX
 	 * is blocked; they will be refreshed on the first update after wake.
 	 *
 	 * Also force RX tail = head so c_spi_num_slots() returns 0 and the
-	 * spi_rx_thread does not attempt a read against the sleeping device.
+	 * nrc_spi_rx_thread does not attempt a read against the sleeping device.
 	 */
 	if (NRC_PS_IS_SLEEPING(hdev) || NRC_DRV_IS_ASLEEP(hdev)) {
 		hdev->slot[RX_SLOT].tail = hdev->slot[RX_SLOT].head;
@@ -1787,15 +1672,16 @@ int spi_update_status(struct nrc_hif_device *hdev)
 		}
 	}
 
-	/* Initial TX state is head=32, tail=-1, which is a gap of 33.
-	 * Any value > 33 means pointers have desynchronized (e.g. wrapped around).
+	/* Initial TX state is head=TX_SLOT_NUM_MAX, tail=0, which is a gap of
+	 * TX_SLOT_NUM_MAX. Any value above it means pointers have
+	 * desynchronized (e.g. wrapped around).
 	 *
-	 * NOTE: spi_hif_reset_tx/rx must NOT be called while SLOT_SYNC_LOCK
+	 * NOTE: nrc_spi_hif_reset_rx must NOT be called while SLOT_SYNC_LOCK
 	 * is held — they call disable_irq → synchronize_irq, which waits for
 	 * the IRQ handler thread. That thread also acquires SLOT_SYNC_LOCK,
 	 * causing a deadlock. Instead, set flags here and call after unlock.
 	 */
-	if (c_spi_num_slots(hdev, TX_SLOT) > 33) {
+	if (c_spi_num_slots(hdev, TX_SLOT) > TX_SLOT_NUM_MAX) {
 		WRN("TX_gap:%u head:%u vs tail:%u (ps=%s)",
 		    c_spi_num_slots(hdev, TX_SLOT), hdev->slot[TX_SLOT].head,
 		    hdev->slot[TX_SLOT].tail, NRC_PS_STATE_STR(hdev));
@@ -1804,7 +1690,7 @@ int spi_update_status(struct nrc_hif_device *hdev)
 			need_tx_reset = true;
 	}
 
-	if (c_spi_num_slots(hdev, RX_SLOT) > 33) {
+	if (c_spi_num_slots(hdev, RX_SLOT) > 32) {
 		WRN("RX_gap:%u head:%u vs tail:%u (ps=%s)",
 		    c_spi_num_slots(hdev, RX_SLOT), hdev->slot[RX_SLOT].head,
 		    hdev->slot[RX_SLOT].tail, NRC_PS_STATE_STR(hdev));
@@ -1818,20 +1704,20 @@ int spi_update_status(struct nrc_hif_device *hdev)
 	/*
 	 * Deferred slot reset — safe now that SLOT_SYNC_LOCK is released.
 	 *
-	 * Use spi_reset_slot_tx/rx() (IRQ-thread-safe) instead of
-	 * spi_hif_reset_tx/rx() (process context only).
+	 * Use nrc_spi_reset_slot_tx/rx() (IRQ-thread-safe) instead of
+	 * nrc_spi_hif_reset_rx() (process context only).
 	 *
-	 * spi_hif_reset_tx/rx() calls disable_irq() → synchronize_irq(),
+	 * nrc_spi_hif_reset_rx() calls disable_irq() → synchronize_irq(),
 	 * which waits for this IRQ thread to finish — causing a self-deadlock.
-	 * spi_reset_slot_tx/rx() only corrects local slot counters; no IRQ
+	 * nrc_spi_reset_slot_tx/rx() only corrects local slot counters; no IRQ
 	 * control, no WIM command. FW-side sync is not needed here: the local
 	 * correction above (tail = head) already prevents further bad reads,
 	 * and FW re-establishes clean state via the normal FW_READY flow.
 	 */
 	if (need_tx_reset)
-		spi_reset_slot_tx(hdev);
+		nrc_spi_reset_slot_tx(hdev);
 	if (need_rx_reset)
-		spi_reset_slot_rx(hdev);
+		nrc_spi_reset_slot_rx(hdev);
 
 	/* Trigger any event deferred by spi_process_device_status (return 0 path).
 	 * This covers DEVICE_READY events like FW_READY_FROM_PS / FW_READY_FROM_WDT
@@ -1839,15 +1725,10 @@ int spi_update_status(struct nrc_hif_device *hdev)
 	if (pending_event.type != 0)
 		nrc_spi_trigger_event(&pending_event);
 
-	/* no need to update credit while loopback test */
-	if (hdev->params->loopback) {
-		goto done;
-	}
-
 	/* Update credit rear pointers and report to HAL */
 	spi_update_credits(spi, hdev, status);
 
-	/* Log flow control information if debug is enabled */
+	/* Slot and credit trace (VBS, SLOT/CREDIT) */
 	spi_debug_flow_control(hdev);
 
 	/* Throttles IRQ frequency on low-spec CPUs if slots are full */
@@ -1867,7 +1748,7 @@ done:
  * @hdev: HIF device structure (must not be NULL)
  *
  * Processes SPI interrupts by updating device status.
- * spi_update_status() will wake appropriate threads based on slot availability.
+ * nrc_spi_update_status() will wake appropriate threads based on slot availability.
  * Called condition: hdev must be non-NULL and core references must be ready.
  */
 static void spi_irq_handler(struct nrc_hif_device *hdev)
@@ -1881,11 +1762,11 @@ static void spi_irq_handler(struct nrc_hif_device *hdev)
 	VBS_BUS("%s", __func__);
 
 	/* Update device status and wake appropriate threads */
-	spi_update_status(hdev);
+	nrc_spi_update_status(hdev);
 }
 
 /* Threaded IRQ handler - runs in thread context */
-irqreturn_t spi_irq(int irq, void *data)
+irqreturn_t nrc_spi_irq(int irq, void *data)
 {
 	struct nrc_hif_device *hdev = data;
 
@@ -1908,28 +1789,31 @@ static void spi_poll_status(struct work_struct *work)
 		return;
 
 	/* Update device status and wake appropriate threads */
-	spi_update_status(priv->hdev);
+	nrc_spi_update_status(priv->hdev);
 }
 
-int spi_poll_thread(void *data)
+int nrc_spi_poll_thread(void *data)
 {
 	struct nrc_hif_device *hdev = (struct nrc_hif_device *)data;
 	struct nrc_spi_priv *priv = (struct nrc_spi_priv *)hdev->priv;
-	int gpio = spi_gpio_irq;
+	int gpio = nrc_spi_gpio_irq;
 	int interval = priv->polling_interval;
 	int ret;
 
 	DBG_HIF("poll_thread: gpio=%d interval=%d", gpio, interval);
 
-	if (WARN_ON(interval <= 0))
-		return -1;
+	/* polling_interval is a module parameter */
+	if (interval <= 0) {
+		ERR("invalid polling_interval %d", interval);
+		return -EINVAL;
+	}
 
 	interval *= 1000;
 
 	while (!kthread_should_stop()) {
 		if (gpio < 0) {
-			/* spi_irq calls spi_update_status which wakes appropriate threads */
-			spi_irq(-1, hdev);
+			/* nrc_spi_irq() -> nrc_spi_update_status() wakes the threads */
+			nrc_spi_irq(-1, hdev);
 		} else {
 			ret = gpio_get_value_cansleep(gpio);
 
@@ -1937,7 +1821,7 @@ int spi_poll_thread(void *data)
 				ERR("%s: gpio_get_value_cansleep() failed, ret=%d",
 				    __func__, ret);
 			else if (ret == !!(CSPI_EIRQ_MODE & 1))
-				spi_irq(gpio, hdev);
+				nrc_spi_irq(gpio, hdev);
 		}
 
 		usleep_range(interval, interval + 100);
@@ -1953,7 +1837,7 @@ int spi_poll_thread(void *data)
 
 static DEFINE_MUTEX(irq_mutex);
 
-void c_spi_enable_irq(struct spi_device *spi, bool enable, u8 mask)
+void nrc_cspi_enable_irq(struct spi_device *spi, bool enable, u8 mask)
 {
 	int ret = 0, retry = 0;
 	u8 m = 0, e = 0x00;
@@ -1982,7 +1866,7 @@ void c_spi_enable_irq(struct spi_device *spi, bool enable, u8 mask)
 	}
 
 	for (retry = 0; retry < MAX_ENABLE_IRQ_RETRY; retry++) {
-		ret = c_spi_read_regs(spi, C_SPI_EIRQ_ENABLE, &e, sizeof(u8));
+		ret = nrc_cspi_read_regs(spi, C_SPI_EIRQ_ENABLE, &e, sizeof(u8));
 		if (ret) {
 			DBG_HIF("enable_irq: read retry %d", retry + 1);
 			mdelay(MAX_ENABLE_IRQ_DELAY);
@@ -2010,7 +1894,7 @@ skip:
 	mutex_unlock(&irq_mutex);
 }
 
-void c_spi_config(struct nrc_spi_priv *priv, struct nrc_hif_device *hdev)
+void nrc_cspi_config(struct nrc_spi_priv *priv, struct nrc_hif_device *hdev)
 {
 	struct spi_sys_reg *sys = &priv->hw.sys;
 	static u16 last_chip_id = 0;
@@ -2069,10 +1953,10 @@ void c_spi_config(struct nrc_spi_priv *priv, struct nrc_hif_device *hdev)
 			INFO("Firmware");
 	}
 
-	c_spi_enable_irq(priv->spi, false,
-			 CSPI_EIRQ_A_ENABLE); /* cleanup shadow reg */
-	c_spi_enable_irq(priv->spi, spi_gpio_irq >= 0 ? true : false,
-			 CSPI_EIRQ_A_ENABLE);
+	nrc_cspi_enable_irq(priv->spi, false,
+			    CSPI_EIRQ_A_ENABLE); /* cleanup shadow reg */
+	nrc_cspi_enable_irq(priv->spi, nrc_spi_gpio_irq >= 0 ? true : false,
+			    CSPI_EIRQ_A_ENABLE);
 	/* A_ENABLE includes S_ENABLE bit — sync throttle flag */
 	priv->data_irq_disabled = false;
 }
@@ -2091,12 +1975,11 @@ void c_spi_config(struct nrc_spi_priv *priv, struct nrc_hif_device *hdev)
  * hardware line when the board provides one, otherwise fall back to the bus
  * write.
  */
-int nrc_cspi_hw_reset(struct nrc_spi_priv *priv)
+static int nrc_cspi_hw_reset(struct nrc_spi_priv *priv)
 {
 	if (!priv)
 		return -EINVAL;
 
-#if defined(ENABLE_HW_RESET)
 	/*
 	 * The reset line has to be named explicitly, either by the device tree
 	 * or by the spi_reset_gpio module parameter, and the device tree wins
@@ -2108,7 +1991,7 @@ int nrc_cspi_hw_reset(struct nrc_spi_priv *priv)
 	 * chip at base 512, so the same physical pin is 516 there; boards on
 	 * such kernels use the device tree instead.
 	 */
-#if defined(CONFIG_SPI_USE_DT)
+#if defined(NRC_SPI_USE_DT)
 	if (priv->reset_gpio) {
 		/* Assert (active low line, so a 1 here drives reset) */
 		gpiod_set_value_cansleep(priv->reset_gpio, 1);
@@ -2126,47 +2009,67 @@ int nrc_cspi_hw_reset(struct nrc_spi_priv *priv)
 	nrc_gpio_set_value(priv->reset_gpio_num, 1);
 	INFO("Chip reset: hardware line (param gpio %d)", priv->reset_gpio_num);
 	return 0;
-#else
-	return -ENODEV;
-#endif
 }
 
-void nrc_cspi_sw_reset(struct spi_device *spi)
+static void nrc_cspi_sw_reset(struct spi_device *spi)
 {
 	/* 0xC8 is the magic value that asks the device to reset itself. */
 	c_spi_write_reg(spi, C_SPI_DEVICE_STATUS, 0xC8);
 	INFO("Chip reset: soft reset over C-SPI");
 }
 
+/*
+ * A reset line that does not reach the chip (an RPi5 and an RK3576 bench: the
+ * device tree names one, the board does not wire it) leaves the firmware
+ * running. A chip that was reset does not answer as firmware right after the
+ * pulse; one that does is reset over the bus.
+ */
+static bool nrc_cspi_fw_still_running(struct nrc_spi_priv *priv,
+				      struct spi_device *spi)
+{
+	struct spi_sys_reg sys;
+	bool poll = priv->boot_poll;
+	int ret;
+
+	priv->boot_poll = true;	/* a read that fails here is the reset at work */
+	ret = nrc_spi_read_sys_reg(spi, &sys);
+	priv->boot_poll = poll;
+
+	return ret == 0 && (sys.status & 0x1) &&
+	       (sys.sw_id & 0xFFFF) == NRC_SW_ID &&
+	       ((sys.sw_id >> 16) & 0xFFFF) == sys.chip_id;
+}
+
 void nrc_cspi_reset(struct nrc_spi_priv *priv, struct spi_device *spi)
 {
-	if (nrc_cspi_hw_reset(priv) == 0)
+	if (nrc_cspi_hw_reset(priv) == 0 &&
+	    !nrc_cspi_fw_still_running(priv, spi))
 		return;
 
 	nrc_cspi_sw_reset(spi);
 }
 
-#if defined(ENABLE_HW_RESET)
 /*
  * Request the HW reset GPIO given by the spi_reset_gpio module param.
  * Used only when DT reset-gpios is absent; DT always takes precedence.
  */
 static int nrc_cspi_reset_gpio_param_request(struct nrc_spi_priv *priv)
 {
-	if (!priv || spi_reset_gpio < 0)
+	struct gpio_desc *desc;
+
+	if (!priv || nrc_spi_reset_gpio < 0)
 		return 0; /* soft-reset: no param GPIO */
-#if defined(CONFIG_SPI_USE_DT)
+#if defined(NRC_SPI_USE_DT)
 	if (priv->reset_gpio)
 		return 0; /* DT reset-gpios present, param ignored */
 #endif
-	if (IS_ERR(nrc_gpio_request(spi_reset_gpio, "nrc-reset"))) {
-		ERR("gpio_request(nrc-reset param %d) failed", spi_reset_gpio);
-		return -EINVAL;
-	}
+	desc = nrc_gpio_request(nrc_spi_reset_gpio, "nrc-reset");
+	if (IS_ERR(desc))
+		return PTR_ERR(desc);
 	/* Deasserted (active low): drive high. */
-	nrc_gpio_direction_output(spi_reset_gpio, 1);
-	priv->reset_gpio_num = spi_reset_gpio;
-	INFO("HW reset via module param GPIO %d", spi_reset_gpio);
+	nrc_gpio_direction_output(nrc_spi_reset_gpio, 1);
+	priv->reset_gpio_num = nrc_spi_reset_gpio;
+	INFO("HW reset via module param GPIO %d", nrc_spi_reset_gpio);
 	return 0;
 }
 
@@ -2177,72 +2080,71 @@ static void nrc_cspi_reset_gpio_param_free(struct nrc_spi_priv *priv)
 	nrc_gpio_free(priv->reset_gpio_num);
 	priv->reset_gpio_num = -1;
 }
-#endif
 
+/*
+ * Claim the reset and IRQ GPIOs. Returns 0 or the cause of the failure (e.g.
+ * -EBUSY, or -EPROBE_DEFER while the GPIO controller is not ready yet).
+ */
 int nrc_cspi_gpio_alloc(struct spi_device *spi)
 {
-#if defined(ENABLE_HW_RESET)
-#if defined(CONFIG_SPI_USE_DT)
-	((struct nrc_spi_priv *)(spi->dev.platform_data))->reset_gpio =
-		devm_gpiod_get_optional(&spi->dev, "reset", GPIOD_OUT_LOW);
-	if (IS_ERR(((struct nrc_spi_priv *)(spi->dev.platform_data))
-			   ->reset_gpio)) {
-		ERR("gpio_request(nrc-reset) failed");
+	struct gpio_desc *desc;
+	int ret;
+
+#if defined(NRC_SPI_USE_DT)
+	desc = devm_gpiod_get_optional(&spi->dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(desc)) {
+		ret = PTR_ERR(desc);
 		goto err;
 	}
+	((struct nrc_spi_priv *)(spi->dev.platform_data))->reset_gpio = desc;
 #endif
 
 	/*
 	 * Claim the reset GPIO named by the spi_reset_gpio module param.
 	 * With DT this is only the fallback for a missing reset-gpios; without
 	 * DT it is the only way to pick the reset GPIO at runtime, so the
-	 * request must not be tied to CONFIG_SPI_USE_DT.
+	 * request must not be tied to NRC_SPI_USE_DT.
 	 */
-	if (nrc_cspi_reset_gpio_param_request(spi->dev.platform_data) < 0)
+	ret = nrc_cspi_reset_gpio_param_request(spi->dev.platform_data);
+	if (ret < 0)
 		goto err;
-#endif
 
 	/* Power save GPIO allocation moved to HAL initialization -
 	 * will be handled when power_save parameter is available via nw structure */
 
-#ifndef CONFIG_SPI_USE_DT /* spi->irq is real irq number, not gpio number by setting in dts */
-	if (spi_gpio_irq >= 0) {
+#ifndef NRC_SPI_USE_DT /* spi->irq is real irq number, not gpio number by setting in dts */
+	if (nrc_spi_gpio_irq >= 0) {
 		/* Claim gpio used for irq */
-		if (nrc_gpio_request(spi_gpio_irq, "nrc-spi-irq") < 0) {
-			ERR("gpio_request() failed (%d)",
-			    spi_gpio_irq);
+		desc = nrc_gpio_request(nrc_spi_gpio_irq, "nrc-spi-irq");
+		if (IS_ERR(desc)) {
+			ret = PTR_ERR(desc);
 			goto err_rst_free;
 		}
-		nrc_gpio_direction_input(spi_gpio_irq);
+		nrc_gpio_direction_input(nrc_spi_gpio_irq);
 	}
 #endif
 
 	return 0;
 
-#ifndef CONFIG_SPI_USE_DT
+#ifndef NRC_SPI_USE_DT
 err_rst_free:
 #endif
-#if defined(ENABLE_HW_RESET)
 err:
 	/* Safe when the param GPIO was never claimed (reset_gpio_num == -1) */
 	nrc_cspi_reset_gpio_param_free(spi->dev.platform_data);
-#endif
-	return -EINVAL;
+	return ret;
 }
 
 void nrc_cspi_gpio_free(struct spi_device *spi)
 {
-#if defined(ENABLE_HW_RESET)
 	/* Release param HW reset GPIO if it was requested. */
 	nrc_cspi_reset_gpio_param_free(spi->dev.platform_data);
-#endif
 
 	/* Power save GPIO cleanup moved to HAL cleanup */
 
-#ifndef CONFIG_SPI_USE_DT /* spi->irq is real irq number, not gpio number by setting in dts */
-	if (spi_gpio_irq >= 0) {
-		nrc_gpio_free(spi_gpio_irq);
-	}
+#ifndef NRC_SPI_USE_DT /* spi->irq is real irq number, not gpio number by setting in dts */
+	if (nrc_spi_gpio_irq >= 0)
+		nrc_gpio_free(nrc_spi_gpio_irq);
 #endif
 }
 
@@ -2269,7 +2171,7 @@ struct nrc_spi_priv *nrc_cspi_alloc(struct spi_device *dev)
 
 	INIT_DELAYED_WORK(&priv->work, spi_poll_status);
 
-	priv->polling_interval = spi_polling_interval; /* from module param */
+	priv->polling_interval = nrc_spi_polling_interval; /* from module param */
 	priv->reset_gpio_num = -1; /* param HW reset GPIO unused by default */
 	priv->power_save_gpio_allocated = false; /* GPIO resource tracking */
 	priv->power_save_gpio_number = -1; /* No GPIO allocated initially */
@@ -2298,7 +2200,7 @@ void nrc_cspi_free(struct nrc_spi_priv *priv)
 
 /* spi_driver structure moved to nrc-spi-init.c */
 
-#ifndef CONFIG_SPI_USE_DT
+#ifndef NRC_SPI_USE_DT
 static struct spi_board_info bi = {
 	.modalias = NRC_DRIVER_NAME,
 	//	.chip_select = 0,
@@ -2306,92 +2208,67 @@ static struct spi_board_info bi = {
 };
 #endif
 
-#ifdef CONFIG_SPI_USE_FUNC
-
-static int __spi_controller_match(struct device *dev, const void *data)
-{
-	struct spi_controller *ctlr;
-	const u16 *bus_num = data;
-
-	ctlr = container_of(dev, struct spi_controller, dev);
-
-	if (!ctlr) {
-		return 0;
-	}
-
-	return ctlr->bus_num == *bus_num;
-}
-
-static struct spi_controller *spi_busnum_to_master(u16 bus_num)
-{
-	struct platform_device *pdev = NULL;
-	struct spi_master *master = NULL;
-	struct spi_controller *ctlr = NULL;
-	struct device *dev = NULL;
-
-	pdev = platform_device_alloc("pdev", PLATFORM_DEVID_NONE);
-	pdev->num_resources = 0;
-	platform_device_add(pdev);
-
-	master = spi_alloc_master(&pdev->dev, sizeof(void *));
-	if (!master) {
-		ERR("Error: failed to allocate SPI master device");
-		platform_device_unregister(pdev);
-		return NULL;
-	}
-
-	dev = class_find_device(master->dev.class, NULL, &bus_num,
-				__spi_controller_match);
-	if (dev) {
-		ctlr = container_of(dev, struct spi_controller, dev);
-		/* class_find_device takes a reference, release it */
-		put_device(dev);
-	}
-
-	spi_master_put(master);
-	platform_device_unregister(pdev);
-
-	return ctlr;
-}
-#endif
-
-#ifndef CONFIG_SPI_USE_DT
+#ifndef NRC_SPI_USE_DT
+/*
+ * Returns the new device, ERR_PTR(-EBUSY) when the chip select already has one
+ * (made from a DT overlay: the driver binds to it), or another ERR_PTR when no
+ * device was made.
+ */
 struct spi_device *nrc_create_spi_device(void)
 {
 	struct spi_master *master;
 	struct spi_device *spi;
+	struct device *dev;
+	char name[32];
+	int waited_ms = 0;
 
 	/* Apply module parameters */
-	bi.bus_num = spi_bus_num;
-	bi.chip_select = spi_cs_num;
-	bi.irq = (spi_gpio_irq >= 0 && spi_polling_interval <= 0) ?
-			 gpio_to_irq(spi_gpio_irq) :
+	bi.bus_num = nrc_spi_bus_num;
+	bi.chip_select = nrc_spi_cs_num;
+	bi.irq = (nrc_spi_gpio_irq >= 0 && nrc_spi_polling_interval <= 0) ?
+			 gpio_to_irq(nrc_spi_gpio_irq) :
 			 -1;
-	bi.max_speed_hz = hifspeed;
+	bi.max_speed_hz = nrc_hifspeed;
 
-	/* Find the spi master that our device is attached to */
-	master = spi_busnum_to_master(spi_bus_num);
+	/*
+	 * Find the spi master that our device is attached to. At boot nrc_spi
+	 * can load (/etc/modules) before udev has loaded and probed the
+	 * controller, and this path creates the device itself, so it needs the
+	 * controller now: wait up to 5 s.
+	 */
+	while (!(master = spi_busnum_to_master(nrc_spi_bus_num)) && waited_ms < 5000) {
+		msleep(100);
+		waited_ms += 100;
+	}
 	if (!master) {
 		ERR("Could not find spi master with the bus number %d.",
-		    spi_bus_num);
-		return NULL;
+		    nrc_spi_bus_num);
+		return ERR_PTR(-ENODEV);
+	}
+	if (waited_ms)
+		INFO("spi master %d appeared after %d ms", nrc_spi_bus_num, waited_ms);
+
+	/* Same name and check as spi_add_device(), before it logs an error */
+	snprintf(name, sizeof(name), "%s.%u", dev_name(&master->dev),
+		 bi.chip_select);
+	dev = bus_find_device_by_name(&spi_bus_type, NULL, name);
+	if (dev) {
+		put_device(dev);
+		spi_master_put(master);
+		return ERR_PTR(-EBUSY);
 	}
 
-	/* Instantiate and add a spi device */
+	/* Instantiate and add a spi device; it holds its own controller
+	 * reference, so drop the one spi_busnum_to_master() returned */
 	spi = spi_new_device(master, &bi);
+	spi_master_put(master);
 	if (!spi) {
 		ERR("Failed to instantiate a new spi device.");
-		return NULL;
+		return ERR_PTR(-EIO);
 	}
-	/*
-	 * The SPI core supports multiple chip selects; this driver uses only
-	 * chip_select index 0.
-	 * However, it appears that the function below may need to be used in the future.
-	 * example) int cs = spi_get_chipselect(spi, 0);
-	 */
-	INFO("SPI Device Created (bus_num:%d, cs_num:%d, irq_num:%d, max_speed:%d",
-	     spi->master->bus_num,
-	     spi->chip_select[0],
+	nrc_dbg_init(&spi->dev);
+	INFO("SPI Device Created (bus_num:%d, cs_num:%u, irq_num:%d, max_speed:%u",
+	     spi->controller->bus_num, NRC_SPI_CS(spi),
 	     spi->irq, spi->max_speed_hz);
 	return spi;
 }
@@ -2459,10 +2336,30 @@ void nrc_backend_set_hal_core_refs(struct nrc_hif_device *hdev)
 
 	priv->hdev = hdev;
 
-	memcpy(hdev->params->power_save_gpio, power_save_gpio,
-	       sizeof(power_save_gpio));
+	memcpy(hdev->params->power_save_gpio, nrc_power_save_gpio,
+	       sizeof(nrc_power_save_gpio));
 }
 EXPORT_SYMBOL(nrc_backend_set_hal_core_refs);
+
+/**
+ * nrc_backend_clear_hal_core_refs - Drop the backend's reference to @hdev
+ * @hdev: the HAL core's hdev, about to be freed
+ *
+ * Called by the HAL core right before @hdev is freed, after the HIF stop
+ * freed the IRQ and stopped the threads: the poll work is the only backend
+ * user left.
+ */
+void nrc_backend_clear_hal_core_refs(struct nrc_hif_device *hdev)
+{
+	struct nrc_spi_priv *priv = hdev ? hdev->priv : NULL;
+
+	if (!priv || priv->hdev != hdev)
+		return;
+
+	cancel_delayed_work_sync(&priv->work);
+	WRITE_ONCE(priv->hdev, NULL);
+}
+EXPORT_SYMBOL(nrc_backend_clear_hal_core_refs);
 
 /**
  * nrc_spi_get_priv - Get global SPI private data
@@ -2475,27 +2372,10 @@ struct nrc_spi_priv *nrc_spi_get_priv(void)
 	unsigned long flags;
 
 	spin_lock_irqsave(&g_spi_priv_lock, flags);
-	priv = g_spi_priv;
+	priv = nrc_g_spi_priv;
 	spin_unlock_irqrestore(&g_spi_priv_lock, flags);
 
 	return priv;
-}
-
-/**
- * nrc_spi_is_initialized - Check if SPI module is initialized
- *
- * Returns: true if initialized, false otherwise
- */
-bool nrc_spi_is_initialized(void)
-{
-	bool initialized;
-	unsigned long flags;
-
-	spin_lock_irqsave(&g_spi_priv_lock, flags);
-	initialized = (g_spi_priv != NULL);
-	spin_unlock_irqrestore(&g_spi_priv_lock, flags);
-
-	return initialized;
 }
 
 /**
@@ -2509,8 +2389,8 @@ struct spi_device *nrc_spi_get_device(void)
 	unsigned long flags;
 
 	spin_lock_irqsave(&g_spi_priv_lock, flags);
-	if (g_spi_priv)
-		spi = g_spi_priv->spi;
+	if (nrc_g_spi_priv)
+		spi = nrc_g_spi_priv->spi;
 	spin_unlock_irqrestore(&g_spi_priv_lock, flags);
 
 	return spi;

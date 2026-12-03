@@ -12,7 +12,6 @@
 #include <linux/module.h>
 #include <linux/spi/spi.h>
 #include <linux/gpio.h>
-#include <linux/completion.h>
 #if defined(ANDROID) && defined(CONFIG_PM)
 #include <linux/pm_wakeirq.h>
 #include <linux/pm_runtime.h>
@@ -27,6 +26,7 @@
 
 /* Common directory headers - Callback */
 #include "nrc-backend-hif-callback.h"
+#include "nrc-layers.h"
 
 /* Local module headers */
 #include "nrc-hif-cspi.h"
@@ -36,15 +36,51 @@
 #include "nrc-spi-hif-ops.h"
 #include "nrc-spi-gpio.h"
 
-/* External declarations */
-static DECLARE_COMPLETION(spi_probe_done);
-
-#ifndef CONFIG_SPI_USE_DT
-struct spi_device *nrc_create_spi_device(void);
-#endif
-
-#ifndef CONFIG_SPI_USE_DT
+#ifndef NRC_SPI_USE_DT
+/* The device this module made, until it is deleted */
 static struct spi_device *g_spi_dev;
+static DEFINE_MUTEX(g_spi_dev_lock);
+
+/* A controller deletes its devices when it goes away: forget ours then */
+static int nrc_cspi_bus_notify(struct notifier_block *nb, unsigned long action,
+			       void *data)
+{
+	int ret = NOTIFY_DONE;
+
+	if (action != BUS_NOTIFY_DEL_DEVICE)
+		return NOTIFY_DONE;
+
+	mutex_lock(&g_spi_dev_lock);
+	if (g_spi_dev && data == &g_spi_dev->dev) {
+		g_spi_dev = NULL;
+		ret = NOTIFY_OK;
+	}
+	mutex_unlock(&g_spi_dev_lock);
+	return ret;
+}
+
+static struct notifier_block nrc_cspi_bus_nb = {
+	.notifier_call = nrc_cspi_bus_notify,
+};
+
+/*
+ * Delete the device unless its controller already has. Left open: a controller
+ * removed at the same moment (nrc_spi and the controller unloaded together)
+ * can delete it between the check and the unregister.
+ */
+static void nrc_cspi_delete_device(void)
+{
+	struct spi_device *spi;
+
+	mutex_lock(&g_spi_dev_lock);
+	spi = spi_dev_get(g_spi_dev);
+	g_spi_dev = NULL;
+	mutex_unlock(&g_spi_dev_lock);
+
+	if (spi && device_is_registered(&spi->dev))
+		spi_unregister_device(spi);
+	spi_dev_put(spi);
+}
 #endif
 
 /* SPI device ID table */
@@ -52,11 +88,11 @@ static const struct spi_device_id nrc_spi_id[] = {{NRC_DRIVER_NAME, 0}, {}};
 MODULE_DEVICE_TABLE(spi, nrc_spi_id);
 
 /*
- * struct nrc_spi_priv::reset_gpio only exists on CONFIG_SPI_USE_DT builds, so
+ * struct nrc_spi_priv::reset_gpio only exists on NRC_SPI_USE_DT builds, so
  * every access to it has to be compiled out elsewhere.  Wrap it here once so
  * the reset path below stays free of preprocessor conditionals.
  */
-#if defined(CONFIG_SPI_USE_DT)
+#if defined(NRC_SPI_USE_DT)
 static inline bool nrc_dt_reset_present(struct nrc_spi_priv *priv)
 {
 	return priv->reset_gpio != NULL;
@@ -118,8 +154,8 @@ static int nrc_cspi_device_hw_reset(struct nrc_spi_priv *priv)
 	 * later in spi_hif_probe()). */
 	msleep(NRC_HW_RESET_SETTLE_MS);
 
-	if (spi_hif_wait_rom_boot(priv->spi, &priv->hw.sys,
-				  NRC_HW_RESET_READY_TIMEOUT_MS, false))
+	if (nrc_spi_hif_wait_rom_boot(priv->spi, &priv->hw.sys,
+				      NRC_HW_RESET_READY_TIMEOUT_MS, false))
 		WARN_SPI("Device not responding %dms after reset; probe will keep waiting",
 			 NRC_HW_RESET_SETTLE_MS +
 				 NRC_HW_RESET_READY_TIMEOUT_MS);
@@ -139,9 +175,17 @@ static int nrc_cspi_probe(struct spi_device *spi)
 	struct nrc_spi_priv *priv;
 	int ret = 0;
 
-	INFO("Probe nrc spi device");
+	/* The driver keeps its device state in globals: one device only */
+	priv = nrc_spi_get_priv();
+	if (priv) {
+		dev_err(&spi->dev, "only one device is supported, %s is in use\n",
+			dev_name(&priv->spi->dev));
+		return -EBUSY;
+	}
 
 	nrc_dbg_init(&spi->dev);
+
+	INFO("Probe nrc spi device");
 
 #ifdef ANDROID
 #ifdef CONFIG_PM
@@ -165,21 +209,21 @@ static int nrc_cspi_probe(struct spi_device *spi)
 #endif
 
 	priv = nrc_cspi_alloc(spi);
-	if (IS_ERR(priv)) {
+	if (!priv) {
 		ERR("Failed to nrc_cspi_alloc");
-		complete(&spi_probe_done);
-		return PTR_ERR(priv);
+		ret = -ENOMEM;
+		goto err_wakeup;
 	}
 
 	ret = nrc_cspi_gpio_alloc(spi);
 	if (ret) {
-		ERR("Failed to nrc_cspi_gpio_alloc");
+		dev_err_probe(&spi->dev, ret, "reset or IRQ GPIO\n");
 		goto err_cspi_free;
 	}
 
 	/*
-	 * Publish priv before the reset. spi_read_sys_reg() and
-	 * spi_hif_wait_rom_boot() reach priv through spi_get_drvdata(), and
+	 * Publish priv before the reset. nrc_spi_read_sys_reg() and
+	 * nrc_spi_hif_wait_rom_boot() reach priv through spi_get_drvdata(), and
 	 * they use priv->boot_poll to suppress the read failures that are
 	 * expected while the target comes up. Setting it afterwards left that
 	 * suppression inoperative, so the readiness poll flooded the log with
@@ -189,27 +233,27 @@ static int nrc_cspi_probe(struct spi_device *spi)
 
 	nrc_cspi_device_hw_reset(priv);
 
-	/* Register SPI device for HAL layer to discover */
-	ret = nrc_spi_register_device(spi, priv, nrc_spi_get_hif_ops());
+	/* Set before the HAL attaches: its HIF ops reach priv through it */
+	nrc_g_spi_priv = priv;
+
+	/* Register the device; this attaches the HAL if it is loaded */
+	ret = nrc_spi_register_device(spi, priv, nrc_spi_get_hif_ops(),
+				      nrc_spi_init_debugfs(spi));
 	if (ret) {
 		ERR("Failed to register SPI device for HAL layer");
-		goto err_gpio_free;
+		goto err_debugfs;
 	}
 
-	g_spi_priv = priv; /* Set global reference */
-
-	/* Initialize SPI debugfs */
-	nrc_spi_init_debugfs(spi);
-
 	INFO("NRC SPI device registered successfully for HAL layer");
-	complete(&spi_probe_done);
 	return 0;
 
-err_gpio_free:
+err_debugfs:
+	nrc_g_spi_priv = NULL;
+	nrc_spi_exit_debugfs();
 	nrc_cspi_gpio_free(spi);
 err_cspi_free:
 	nrc_cspi_free(priv);
-
+err_wakeup:
 	spi_set_drvdata(spi, NULL);
 #ifdef ANDROID
 #ifdef CONFIG_PM
@@ -217,15 +261,20 @@ err_cspi_free:
 	device_init_wakeup(&spi->dev, false);
 #endif
 #endif
-	complete(&spi_probe_done);
 	return ret;
 }
 
 /**
  * nrc_cspi_remove - SPI device remove function
  * @spi: SPI device to remove
+ *
+ * Returns: 0 on older kernels, void on newer kernels
  */
+#if KERNEL_VERSION(5, 18, 0) > LINUX_VERSION_CODE
+static int nrc_cspi_remove(struct spi_device *spi)
+#else
 static void nrc_cspi_remove(struct spi_device *spi)
+#endif
 {
 	struct nrc_spi_priv *priv;
 
@@ -237,31 +286,35 @@ static void nrc_cspi_remove(struct spi_device *spi)
 #endif
 	INFO("Remove nrc spi device");
 
+	/* Detach the HAL while the device still works */
+	nrc_spi_unregister_device(spi);
+
 	/* Cleanup SPI debugfs */
 	nrc_spi_exit_debugfs();
 
 	priv = spi_get_drvdata(spi);
 	if (!priv) {
 		WARN_SPI("SPI device data is NULL");
+#if KERNEL_VERSION(5, 18, 0) > LINUX_VERSION_CODE
+		return 0;
+#else
 		return;
+#endif
 	}
 
 	/* Force IRQ cleanup if the frontend was not stopped first (e.g. SPI
 	 * device removed on reboot while the driver is still up). */
 	nrc_spi_free_irq(priv);
 
-	/* Cancel any pending work - this is safe */
-	cancel_delayed_work_sync(&priv->work);
+	/* Threads still running after the HAL detach: stop them while priv is
+	 * still valid */
+	if (priv->kthread || priv->polling_kthread) {
+		WARN_SPI("threads still running after HAL detach");
+		nrc_spi_stop_threads(priv);
+	}
 
-	/* Only warn about leftover threads - never call kthread_stop() to avoid use-after-free */
-	if (priv->polling_kthread) {
-		WARN_SPI("polling_kthread still exists during module unload - leaked");
-	}
-	if (priv->kthread) {
-		WARN_SPI("kthread still exists during module unload - leaked");
-	}
-	/* Unregister SPI device from HAL layer */
-	nrc_spi_unregister_device(spi);
+	/* Cancel any pending work, after the threads that can queue it */
+	cancel_delayed_work_sync(&priv->work);
 
 	/* Cleanup power save GPIO if it was allocated */
 	if (priv->power_save_gpio_allocated &&
@@ -274,21 +327,15 @@ static void nrc_cspi_remove(struct spi_device *spi)
 	}
 
 	spi_set_drvdata(spi, NULL);
-	g_spi_priv = NULL; /* Clear global reference */
+	nrc_g_spi_priv = NULL; /* Clear global reference */
 
 	nrc_cspi_gpio_free(spi);
 	nrc_cspi_free(priv);
 
 	INFO("NRC SPI device removed successfully");
-}
-
-/* For reboot or halt */
-/* after shutdown, remove is called, so simply implemented for only ps */
-/* Note: Wake handling is now done by HAL platform driver shutdown callback */
-static void nrc_cspi_shutdown(struct spi_device *spi)
-{
-	INFO("Shutdown nrc spi device");
-	/* HAL handles wake during system shutdown via its own shutdown callback */
+#if KERNEL_VERSION(5, 18, 0) > LINUX_VERSION_CODE
+	return 0;
+#endif
 }
 
 /* SPI driver structure */
@@ -296,10 +343,11 @@ static struct spi_driver nrc_cspi_driver = {
 	.id_table = nrc_spi_id,
 	.probe = nrc_cspi_probe,
 	.remove = nrc_cspi_remove,
-	.shutdown = nrc_cspi_shutdown,
 	.driver =
 		{
 			.name = NRC_DRIVER_NAME,
+			/* nrc_core and the frontends hold the device */
+			.suppress_bind_attrs = true,
 		},
 };
 
@@ -308,9 +356,9 @@ static struct spi_driver nrc_cspi_driver = {
  *
  * Returns: 0 on success, negative error code on failure
  */
-static int __init nrc_cspi_init(void)
+int __init nrc_cspi_init(void)
 {
-#ifndef CONFIG_SPI_USE_DT
+#ifndef NRC_SPI_USE_DT
 	struct spi_device *spi;
 #endif
 	int ret = 0;
@@ -318,50 +366,39 @@ static int __init nrc_cspi_init(void)
 	/* Initialize SPI parameters */
 	nrc_spi_params_init();
 
-#ifndef CONFIG_SPI_USE_DT
+#ifndef NRC_SPI_USE_DT
+	ret = bus_register_notifier(&spi_bus_type, &nrc_cspi_bus_nb);
+	if (ret)
+		return ret;
+
+	/* Created unlocked: adding it calls the bus notifiers, ours takes the lock */
 	spi = nrc_create_spi_device();
-	if (IS_ERR(spi)) {
-		ERR("Failed to nrc_create_spi_dev");
-		goto out;
-	}
+	if (spi == ERR_PTR(-EBUSY))
+		INFO("SPI%d.%d already exists (DT): binding to it",
+		     nrc_spi_bus_num, nrc_spi_cs_num);
+	else if (IS_ERR(spi))
+		WARN_SPI("no SPI device: nothing attaches until a reload with its controller up");
+	if (IS_ERR(spi))
+		spi = NULL;
+	mutex_lock(&g_spi_dev_lock);
 	g_spi_dev = spi;
+	mutex_unlock(&g_spi_dev_lock);
 #endif
 
+	/* The HAL attaches from probe; no device means nothing attaches */
 	ret = spi_register_driver(&nrc_cspi_driver);
 	if (ret) {
 		ERR("Failed to register SPI driver(%s): %d",
 		    nrc_cspi_driver.driver.name, ret);
-		goto unregister_device;
-	}
-
-	/* Wait for SPI device probe to complete.
-	 * The SPI core probes devices asynchronously after driver registration.
-	 * Other modules (nrc_core, nrc_wlan) depend on the SPI device being
-	 * fully probed, so we must wait here before returning from module_init.
-	 * This ensures modprobe can load the entire dependency chain
-	 * (nrc_spi → nrc_core → nrc_wlan) in one shot without timing issues.
-	 */
-	if (!wait_for_completion_timeout(&spi_probe_done,
-					 msecs_to_jiffies(5000))) {
-		ERR("SPI device probe timed out — no matching device found");
-		spi_unregister_driver(&nrc_cspi_driver);
-		ret = -ENODEV;
-		goto unregister_device;
-	}
-
-	if (!g_spi_priv) {
-		ERR("SPI device probe failed");
-		spi_unregister_driver(&nrc_cspi_driver);
-		ret = -ENODEV;
-		goto unregister_device;
+		goto delete_device;
 	}
 
 	return 0;
 
-unregister_device:
-#ifndef CONFIG_SPI_USE_DT
-	spi_unregister_device(spi);
-out:
+delete_device:
+#ifndef NRC_SPI_USE_DT
+	nrc_cspi_delete_device();
+	bus_unregister_notifier(&spi_bus_type, &nrc_cspi_bus_nb);
 #endif
 	return ret;
 }
@@ -369,17 +406,11 @@ out:
 /**
  * nrc_cspi_exit - Cleanup NRC SPI module
  */
-static void __exit nrc_cspi_exit(void)
+void nrc_cspi_exit(void)
 {
-#ifndef CONFIG_SPI_USE_DT
-	spi_unregister_device(g_spi_dev);
+#ifndef NRC_SPI_USE_DT
+	nrc_cspi_delete_device();
+	bus_unregister_notifier(&spi_bus_type, &nrc_cspi_bus_nb);
 #endif
 	spi_unregister_driver(&nrc_cspi_driver);
 }
-
-module_init(nrc_cspi_init);
-module_exit(nrc_cspi_exit);
-
-MODULE_AUTHOR("Newracom, Inc.(http://www.newracom.com)");
-MODULE_LICENSE("Dual BSD/GPL");
-MODULE_DESCRIPTION("Newracom 802.11 driver");

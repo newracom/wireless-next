@@ -22,31 +22,18 @@
 #include "nrc-hal-core-callback.h"
 #include "nrc-hal-core-interface.h"
 #include "nrc-backend-hif-interface.h"
-
-// #if defined(CONFIG_NRC_HIF_SSP)
-// #include "nrc-hif-ssp.h"
-// #elif defined(CONFIG_NRC_HIF_UART)
-// #include "nrc-hif-uart.h"
-// #elif defined(CONFIG_NRC_HIF_DEBUG)
-// #include "nrc-hif-debug.h"
-// #elif defined(CONFIG_NRC_HIF_CSPI)
-// /* SPI HIF functions are accessed through nrc-hif.h interface */
-// #elif defined(CONFIG_NRC_HIF_SDIO)
-// #include "nrc-hif-sdio.h"
-// #endif
+#include "nrc-trx-stats.h"
 
 /* Local module headers */
 #include "hif.h"
 #include "wim.h"
-#include "nrc-dump.h"
 #include "nrc-vendor.h"
 #include "nrc-tx.h"
 #include "nrc-init.h"
+#include "nrc-bd.h"
 #include "nrc-debug.h"
 #include "nrc-ps.h"
-#if defined(DEBUG)
 #include "nrc-debug-common.h"
-#endif
 
 struct nrc_hif_device *nrc_hif_alloc(struct device *dev, void *priv,
 				     struct nrc_hif_ops *ops)
@@ -81,9 +68,7 @@ struct nrc_hif_device *nrc_hif_alloc(struct device *dev, void *priv,
 	INIT_WORK(&hdev->mcp_work, nrc_hif_mcp_work);
 
 	init_completion(&hdev->wake_done);
-#ifdef TEST_BLOCK_TX
-	init_completion(&hdev->sleep_done);
-#endif
+	init_completion(&hdev->keep_alive);
 
 	hdev->hif_ops = ops;
 	hdev->priv = priv;
@@ -116,8 +101,10 @@ struct nrc_hif_device *nrc_hif_alloc(struct device *dev, void *priv,
 
 	/* Initialize power save structure */
 	nrc_ps_lock_init(&hdev->ps);
+	init_waitqueue_head(&hdev->ps.state_wq);
+	nrc_ps_twt_init(hdev);
 	hdev->ps.mode = NRC_PS_NONE;
-	hdev->ps.state = NRC_PS_STATE_WAKE;
+	nrc_ps_write_state(&hdev->ps, NRC_PS_STATE_WAKE);
 	hdev->ps.modem_enabled = false;
 	hdev->ps.timeout = 0;
 	hdev->ps.last_sleep_timeout_ms = 0;
@@ -135,6 +122,10 @@ void nrc_hif_free(struct nrc_hif_device *hdev)
 	DBG_HIF("free()");
 
 	nrc_hal_stop(hdev);
+	/* hdev goes away below; the watchdog looks it up when it fires */
+	nrc_ps_wake_wd_cancel_sync();
+	/* The backend outlives this hdev: detach it before any member goes */
+	nrc_backend_clear_hal_core_refs(hdev);
 
 	/* Cleanup WIM response system */
 	nrc_wim_response_deinit(hdev);
@@ -150,6 +141,8 @@ void nrc_hif_free(struct nrc_hif_device *hdev)
 		nrc_debug_free(hdev->debug);
 		hdev->debug = NULL;
 	}
+
+	nrc_bd_free(hdev);
 
 	kfree(hdev);
 }
@@ -235,7 +228,7 @@ void nrc_hif_free_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
 	struct nrc_hal_event_data event = {
 		.type = NRC_HAL_EVT_FREE_SKB, .data = NULL, .data_len = 0};
 
-	if (WARN_ON(!skb)) {
+	if (WARN_ON_ONCE(!skb)) {
 		ERR_HIF("skb is NULL!");
 		return;
 	}
@@ -299,7 +292,6 @@ void nrc_hif_free_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
 	NRC_SKB_TRACK_FREE(hdev, skb, hif->type, false, false);
 }
 
-#if defined(CONFIG_TXQ_ORDER_CHANGE_NRC_DRV)
 /*******************************************************************************
 * FunctionName : is_mgmt
 * Description : Check if the skb is a management frame
@@ -348,11 +340,44 @@ static bool is_urgent_frame(struct sk_buff *skb)
 	 */
 	return ret;
 }
-#endif /* defined(CONFIG_TXQ_ORDER_CHANGE_NRC_DRV) */
 
-int hif_enqueue_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
+/*******************************************************************************
+* FunctionName : enqueue_urgent
+* Description : Put an urgent frame ahead of the other frames of a queue, but
+*		behind the urgent frames already there: they go out in the
+*		order they came, which a receiver wants of the PNs the host
+*		gave them. A deauth still goes to the head, where
+*		nrc_hif_dequeue_wlan_skb() looks for it to send it before a
+*		WIM removes its key [CB#12004].
+* Parameters : q(queue), skb(socket buffer)
+* Returns : None
+*******************************************************************************/
+static void enqueue_urgent(struct sk_buff_head *q, struct sk_buff *skb)
+{
+	struct ieee80211_hdr *mh = (void *)(skb->data + sizeof(struct hif) +
+					    sizeof(struct frame_hdr));
+	struct sk_buff *p, *prev = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&q->lock, flags);
+	if (!ieee80211_is_deauth(mh->frame_control)) {
+		skb_queue_walk(q, p) {
+			if (!is_urgent_frame(p))
+				break;
+			prev = p;
+		}
+	}
+	if (prev)
+		__skb_queue_after(q, prev, skb);
+	else
+		__skb_queue_head(q, skb);
+	spin_unlock_irqrestore(&q->lock, flags);
+}
+
+int nrc_hif_enqueue_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
 {
 	struct hif *hif = (void *)skb->data;
+	struct sk_buff_head *q;
 
 	if ((hif == NULL) || (hdev == NULL)) {
 		ERR_HIF("enqueue_skb failed: null pointer (hif=%p, hdev=%p)",
@@ -361,12 +386,13 @@ int hif_enqueue_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
 	}
 
 	/* Validate HIF header before enqueuing */
-	VALIDATE_HIF_HEADER(skb, "hif_enqueue_skb");
+	VALIDATE_HIF_HEADER(skb, "nrc_hif_enqueue_skb");
+	nrc_trx_stats_hif_tx();
 
 	if (hif->type != HIF_TYPE_FRAME && hif->type != HIF_TYPE_WIM &&
 	    hif->type != HIF_TYPE_LOOPBACK) {
 		ERR_HIF("enqueue_skb failed: invalid HIF type (%d)", hif->type);
-		WARN_ON(true);
+		WARN_ON_ONCE(true);
 		return -EINVAL;
 	}
 
@@ -380,46 +406,16 @@ int hif_enqueue_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
 	 * queue[0] = FRAME packets
 	 * queue[1] = WIM commands (and LOOPBACK)
 	 */
-#if defined(CONFIG_TXQ_ORDER_CHANGE_NRC_DRV)
-	if (NRC_DRV_IS_RUNNING(hdev) && is_urgent_frame(skb)) {
-		/*
-		 * Case 1: enqueue to the head (urgent frames)
-		 */
-		if (hif->type == HIF_TYPE_FRAME) {
-			skb_queue_head(&hdev->queue[0], skb);
-		} else {
-			/* WIM or LOOPBACK */
-			skb_queue_head(&hdev->queue[1], skb);
-		}
-
-		/*
-		 * Case 2: change AC
-		 */
-		// skb_change_ac(hdev, skb, 3);
-
-		/*
-		 * Case 3: change AC and enqueue to the tail
-		 */
-	} else {
-		if (hif->type == HIF_TYPE_FRAME) {
-			skb_queue_tail(&hdev->queue[0], skb);
-		} else {
-			/* WIM or LOOPBACK -> queue[1] */
-			skb_queue_tail(&hdev->queue[1], skb);
-		}
-	}
-#else
-	/*
-	 * HIF_TYPE_WIM and HIF_TYPE_LOOPBACK are using the same queue.
-	 * Explicitly map: FRAME->queue[0], WIM/LOOPBACK->queue[1]
+	q = &hdev->queue[hif->type == HIF_TYPE_FRAME ? 0 : 1];
+	/* Urgent frames (management) go first, so a busy data queue cannot
+	 * hold up a connection.
 	 */
-	if (hif->type == HIF_TYPE_FRAME) {
-		skb_queue_tail(&hdev->queue[0], skb);
-	} else {
-		/* WIM or LOOPBACK -> queue[1] */
-		skb_queue_tail(&hdev->queue[1], skb);
-	}
-#endif /* defined(CONFIG_TXQ_ORDER_CHANGE_NRC_DRV) */
+	if (!NRC_DRV_IS_RUNNING(hdev) || !is_urgent_frame(skb))
+		skb_queue_tail(q, skb);
+	else if (hif->type == HIF_TYPE_FRAME)
+		enqueue_urgent(q, skb);
+	else
+		skb_queue_head(q, skb);
 
 	NRC_SKB_TRACK_QUEUE(hdev, skb, hif->type, false);
 
@@ -432,14 +428,16 @@ int hif_enqueue_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
 }
 
 /**
- * hif_enqueue_mcp_skb - Enqueue SKB to MCP queue
+ * nrc_hif_enqueue_mcp_skb - Enqueue SKB to MCP queue
  * @hdev: HIF device
  * @skb: Socket buffer to enqueue
  *
  * Enqueues frame to MCP-specific queue and schedules MCP work handler.
  * MCP uses separate queues from WLAN to avoid interference.
+ *
+ * Return: 0 on success, -EINVAL or -ENOBUFS on failure.
  */
-int hif_enqueue_mcp_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
+int nrc_hif_enqueue_mcp_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
 {
 	struct hif *hif = (void *)skb->data;
 
@@ -450,13 +448,13 @@ int hif_enqueue_mcp_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
 	}
 
 	/* Validate HIF header before enqueuing to MCP queue */
-	VALIDATE_HIF_HEADER(skb, "hif_enqueue_mcp_skb");
+	VALIDATE_HIF_HEADER(skb, "nrc_hif_enqueue_mcp_skb");
 
 	if (hif->type != HIF_TYPE_FRAME && hif->type != HIF_TYPE_WIM &&
 	    hif->type != HIF_TYPE_LOOPBACK) {
 		ERR_HIF("MCP enqueue_skb failed: invalid HIF type (%d)",
 			hif->type);
-		WARN_ON(true);
+		WARN_ON_ONCE(true);
 		return -EINVAL;
 	}
 
@@ -471,6 +469,17 @@ int hif_enqueue_mcp_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
 	 * mcp_queue[1] = WIM commands (and LOOPBACK)
 	 */
 	if (hif->type == HIF_TYPE_FRAME) {
+		/* Frames come straight from user space and drain only as the
+		 * chip returns credit, so a stalled chip would let the queue
+		 * grow without limit; refuse instead with -ENOBUFS. That error
+		 * stops at netlink: the host library sends frames
+		 * send-and-forget with auto-ack off, so the application is not
+		 * told - the frame is dropped, not counted in hif_tx/mcp_tx,
+		 * and the only trace is the frontend's rate-limited "Failed to
+		 * transmit via MCP queue" error. (WIM requests wait for their
+		 * reply, so queue[1] cannot pile up.) */
+		if (NRC_MCP_FRAME_QUEUE_LEN(hdev) >= NRC_MCP_FRAME_QUEUE_MAX)
+			return -ENOBUFS;
 		skb_queue_tail(&hdev->mcp_queue[0], skb);
 		DBG_HIF("MCP: Enqueued frame to queue[0], len=%d",
 			NRC_MCP_FRAME_QUEUE_LEN(hdev));
@@ -480,6 +489,8 @@ int hif_enqueue_mcp_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
 		DBG_HIF("MCP: Enqueued WIM/LOOPBACK to queue[1], len=%d",
 			NRC_MCP_WIM_QUEUE_LEN(hdev));
 	}
+	/* Counted once queued, so a refused frame is not */
+	nrc_trx_stats_hif_tx();
 
 	NRC_SKB_TRACK_QUEUE(hdev, skb, hif->type, false);
 
@@ -493,7 +504,12 @@ int hif_enqueue_mcp_skb(struct nrc_hif_device *hdev, struct sk_buff *skb)
 
 /**
  * nrc_skb_append_tx_info - Appends tx meta data to the end of skb
+ * @hdev: HIF device
+ * @aid: AID of the destination station
+ * @skb: frame to extend
+ * @frame_injection: true for a frame injected from user space
  *
+ * Return: the number of bytes appended, 0 if the skb could not be extended.
  */
 static u32 nrc_skb_append_tx_info(struct nrc_hif_device *hdev, u16 aid,
 				  struct sk_buff *skb, bool frame_injection)
@@ -502,9 +518,11 @@ static u32 nrc_skb_append_tx_info(struct nrc_hif_device *hdev, u16 aid,
 	struct frame_tx_info_param *p;
 
 	if (skb_tailroom(skb) < tlv_len(sizeof(*p))) {
-		if (WARN_ON(pskb_expand_head(skb, 0, tlv_len(sizeof(*p)),
-					     GFP_ATOMIC)))
+		if (pskb_expand_head(skb, 0, tlv_len(sizeof(*p)), GFP_ATOMIC)) {
+			dev_err_ratelimited(hdev->dev,
+					    "HIF TX no room for TX info, sent without it\n");
 			return 0;
+		}
 	}
 
 	p = nrc_wim_skb_add_tlv(skb, WIM_TLV_EXTRA_TX_INFO, sizeof(*p), NULL);
@@ -515,20 +533,52 @@ static u32 nrc_skb_append_tx_info(struct nrc_hif_device *hdev, u16 aid,
 	p->after_dtim = !!(txi->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM);
 	p->no_ack = !!(txi->flags & IEEE80211_TX_CTL_NO_ACK);
 	p->eosp = 0;
-	p->inject = !!(frame_injection || hdev->params->wlantest);
+	/* Not TX_CTL_INJECTED: some kernels set it on EAPOL, which then goes unencrypted. */
+	p->inject = frame_injection;
 	p->aid = aid;
 
-#if defined(CONFIG_NRC_HIF_PRINT_TX_INFO)
-	VBS_HIF("rts:%d cts_prot:%d sp:%d amdpu:%d noack:%d eosp:%d",
-		p->use_rts, p->use_cts_prot, p->short_preamble, p->ampdu,
-		p->no_ack, p->eosp);
-#endif
+	VBS_HIF("tx info: aid=%u ampdu=%u noack=%u rts=%u 11b_prot=%u sp=%u inject=%u",
+		p->aid, p->ampdu, p->no_ack, p->use_rts, p->use_11b_protection,
+		p->short_preamble, p->inject);
 
 	return tlv_len(sizeof(*p));
 }
 
+/*
+ * Set the HIF subtype (and the AC for management and control) from the
+ * 802.11 frame control. A frame type the firmware cannot take is counted
+ * as a TX drop; the caller frees the frame.
+ */
+static int nrc_hif_frame_subtype(struct nrc_hif_device *hdev, struct hif *hif,
+				 struct frame_hdr *fh, __le16 fc)
+{
+	if (ieee80211_is_data(fc)) {
+		/* temporarily a BE hw_queue instead of the invalid value */
+		hif->subtype = HIF_FRAME_SUB_DATA_BE;
+		return 0;
+	}
+	if (ieee80211_is_mgmt(fc)) {
+		hif->subtype = HIF_FRAME_SUB_MGMT;
+	} else if (ieee80211_is_ctl(fc)) {
+		hif->subtype = HIF_FRAME_SUB_CTRL;
+	} else {
+		NRC_HIF_STAT_ERR(hdev, tx_drop,
+				 "HIF TX unsupported frame control 0x%04x, dropped",
+				 le16_to_cpu(fc));
+		return -EINVAL;
+	}
+	fh->flags.tx.ac = hif->vifindex == 0 ? 3 :
+			  (hdev->hw_queues < 7 ? 5 : 9);
+	return 0;
+}
+
 /**
  * nrc_xmit_injected_frame - transmit a injected 802.11 frame
+ * @vif: interface to send on
+ * @sta: destination station, or NULL
+ * @skb: 802.11 frame
+ *
+ * Return: 0 on success, negative errno on failure.
  */
 int nrc_xmit_injected_frame(struct ieee80211_vif *vif,
 			    struct ieee80211_sta *sta, struct sk_buff *skb)
@@ -567,27 +617,16 @@ int nrc_xmit_injected_frame(struct ieee80211_vif *vif,
 	fh->info.tx.cipher = WIM_CIPHER_TYPE_NONE;
 	fh->flags.tx.ac = txi->hw_queue;
 
-	if (ieee80211_is_data(fc)) {
-		hif->subtype = HIF_FRAME_SUB_DATA_BE;
-	} else if (ieee80211_is_mgmt(fc)) {
-		hif->subtype = HIF_FRAME_SUB_MGMT;
-		fh->flags.tx.ac = (hif->vifindex == 0 ?
-					   3 :
-					   (hdev->hw_queues < 7 ? 5 : 9));
-	} else if (ieee80211_is_ctl(fc)) {
-		hif->subtype = HIF_FRAME_SUB_CTRL;
-		fh->flags.tx.ac = (hif->vifindex == 0 ?
-					   3 :
-					   (hdev->hw_queues < 7 ? 5 : 9));
-	} else {
-		WARN_ON(true);
+	if (nrc_hif_frame_subtype(hdev, hif, fh, fc)) {
+		NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_FRAME, false, false);
+		return -EINVAL;
 	}
 
 	credit = DIV_ROUND_UP(skb->len, hdev->fw.info.buffer_size);
 	DBG_TX("%s ac:%d, pend:%d, credit:%d", __func__, fh->flags.tx.ac,
 	       atomic_read(&hdev->credit.tx_pend[fh->flags.tx.ac]), credit);
 	atomic_add(credit, &hdev->credit.tx_pend[fh->flags.tx.ac]);
-	ret = hif_enqueue_skb(hdev, skb);
+	ret = nrc_hif_enqueue_skb(hdev, skb);
 	if (ret != 0) {
 		nrc_hif_free_skb(hdev, skb);
 	}
@@ -596,7 +635,12 @@ int nrc_xmit_injected_frame(struct ieee80211_vif *vif,
 }
 
 /**
- * nrc_xmit_frame - transmit a 802.11 frame
+ * nrc_xmit_wlan_frame - transmit a 802.11 frame
+ * @vif_index: index of the interface to send on
+ * @aid: AID of the destination station
+ * @skb: 802.11 frame
+ *
+ * Return: 0 on success, negative errno on failure.
  */
 int nrc_xmit_wlan_frame(s8 vif_index, u16 aid, struct sk_buff *skb)
 {
@@ -635,27 +679,21 @@ int nrc_xmit_wlan_frame(s8 vif_index, u16 aid, struct sk_buff *skb)
 		case WLAN_CIPHER_SUITE_CCMP:
 			crypto_tail_len = IEEE80211_CCMP_MIC_LEN;
 			break;
-#ifdef CONFIG_SUPPORT_CCMP_256
 		case WLAN_CIPHER_SUITE_CCMP_256:
 			crypto_tail_len = IEEE80211_CCMP_256_MIC_LEN;
 			break;
-#endif
-#ifdef CONFIG_SUPPORT_GCMP
 		case WLAN_CIPHER_SUITE_GCMP:
 			crypto_tail_len = IEEE80211_GCMP_MIC_LEN;
 			break;
 		case WLAN_CIPHER_SUITE_GCMP_256:
 			crypto_tail_len = IEEE80211_GCMP_MIC_LEN;
 			break;
-#endif
-#ifdef CONFIG_SUPPORT_GMAC
 		case WLAN_CIPHER_SUITE_BIP_GMAC_128:
 			crypto_tail_len = IEEE80211_GMAC_PN_LEN;
 			break;
 		case WLAN_CIPHER_SUITE_BIP_GMAC_256:
 			crypto_tail_len = IEEE80211_GMAC_PN_LEN;
 			break;
-#endif
 
 		default:
 			ERR_TX("Unknown cipher detected.(%d)", key->cipher);
@@ -703,53 +741,23 @@ int nrc_xmit_wlan_frame(s8 vif_index, u16 aid, struct sk_buff *skb)
 	 * TODO:
 	 * - vif index
 	 */
-	if (ieee80211_is_data(fc)) {
-		hifh->subtype = HIF_FRAME_SUB_DATA_BE;
-		/* temporarily use a BE hw_queue instead of the invalid value. */
-	} else if (ieee80211_is_mgmt(fc)) {
-		hifh->subtype = HIF_FRAME_SUB_MGMT;
-		fh->flags.tx.ac = (hifh->vifindex == 0 ?
-					   3 :
-					   (hdev->hw_queues < 7 ? 5 : 9));
-	} else if (ieee80211_is_ctl(fc)) {
-		hifh->subtype = HIF_FRAME_SUB_CTRL;
-		fh->flags.tx.ac = (hifh->vifindex == 0 ?
-					   3 :
-					   (hdev->hw_queues < 7 ? 5 : 9));
-	} else {
-		WARN_ON(true);
+	if (nrc_hif_frame_subtype(hdev, hifh, fh, fc)) {
+		NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_FRAME, false, false);
+		return -EINVAL;
 	}
 
-	if (hdev->params->nullfunc_enable) {
-		if (ieee80211_is_pspoll(fc)) {
-			print_hex_dump(KERN_DEBUG, "tx ps-poll ",
-				       DUMP_PREFIX_NONE, 16, 1, fh, 20, false);
-		}
-	}
 	credit = DIV_ROUND_UP(skb->len, hdev->fw.info.buffer_size);
 	DBG_TX("%s ac:%d, pend:%d, credit:%d", __func__, fh->flags.tx.ac,
 	       atomic_read(&hdev->credit.tx_pend[fh->flags.tx.ac]), credit);
 	atomic_add(credit, &hdev->credit.tx_pend[fh->flags.tx.ac]);
 
-#ifdef NRC_DBG_PRINT_ARP_FRAME
-	if (IS_ARP(skb)) {
-		DBG_TX("TX ARP [type:%d sype:%d, protected:%d, len:%d] [vif:%d, ac:%d]",
-		       WLAN_FC_GET_TYPE(fc), WLAN_FC_GET_STYPE(fc),
-		       ieee80211_has_protected(fc), skb->len, vif_index,
-		       fh->flags.tx.ac);
-	}
-#endif
+	if (IS_ARP(skb))
+		DBG_TX("tx arp: vif=%d ac=%d len=%u protected=%d", vif_index,
+		       fh->flags.tx.ac, skb->len, ieee80211_has_protected(fc));
 
-	if (!hdev->params->loopback) {
-		ret = hif_enqueue_skb(hdev, skb);
-		if (ret != 0) {
-			nrc_hif_free_skb(hdev, skb);
-		}
-	} else {
-		/* Loopback mode: just free SKB */
+	ret = nrc_hif_enqueue_skb(hdev, skb);
+	if (ret != 0)
 		nrc_hif_free_skb(hdev, skb);
-		ret = 0;
-	}
 
 	return ret;
 }
@@ -757,7 +765,8 @@ int nrc_xmit_wlan_frame(s8 vif_index, u16 aid, struct sk_buff *skb)
 /**
  * nrc_xmit_mcp_frame - transmit a MCP data frame
  * @subtype: HIF frame subtype
- * @skb: Socket buffer containing the frame data (without HIF header)
+ * @skb: Socket buffer containing the frame data
+ * @hif_header_included: true when @skb already starts with the HIF header
  *
  * Optimized transmission path for MCP frontend:
  * - No WLAN-specific processing (VIF, STA, IEEE80211)
@@ -765,6 +774,8 @@ int nrc_xmit_wlan_frame(s8 vif_index, u16 aid, struct sk_buff *skb)
  * - Uses dedicated MCP queue and workqueue
  * - Simplified HIF header construction
  * - MCP always uses vif_index=0
+ *
+ * Return: 0 on success, negative errno on failure.
  */
 int nrc_xmit_mcp_frame(int subtype, struct sk_buff *skb,
 		       bool hif_header_included)
@@ -801,7 +812,7 @@ int nrc_xmit_mcp_frame(int subtype, struct sk_buff *skb,
 	VALIDATE_HIF_HEADER(skb, "nrc_xmit_mcp_frame");
 
 	/* Enqueue to MCP-specific queue */
-	ret = hif_enqueue_mcp_skb(hdev, skb);
+	ret = nrc_hif_enqueue_mcp_skb(hdev, skb);
 	if (ret < 0) {
 		nrc_hif_free_skb(hdev, skb);
 	}
@@ -809,60 +820,6 @@ int nrc_xmit_mcp_frame(int subtype, struct sk_buff *skb,
 	return ret;
 }
 
-void nrc_hal_debug_send(struct sk_buff *skb)
-{
-	int ret = 0;
-	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
-
-	if (!hdev) {
-		ERR_HIF("Invalid HIF device");
-		/* Free SKB on error path to prevent leak */
-		if (skb)
-			dev_kfree_skb(skb);
-		return;
-	}
-
-	if (!hdev->debug) {
-		ERR_HIF("Invalid debug structure");
-		/* Free SKB with tracking on error path */
-		nrc_hif_free_skb(hdev, skb);
-		return;
-	}
-
-	ret = hif_enqueue_skb(hdev, skb);
-	if (ret < 0)
-		nrc_hif_free_skb(hdev, skb);
-}
-
-/* trial code */
-#ifdef TEST_BLOCK_TX
-int nrc_hif_wait_tx(struct nrc_hif_device *dev)
-{
-	int ret = -1;
-	int timeout_ms = 2000;
-
-	ret = wait_for_completion_timeout(&dev->sleep_done,
-					  msecs_to_jiffies(timeout_ms));
-	if (ret == 0) {
-		DBG_PS("Timeout(%dmsec) sleeping target", timeout_ms);
-		ret = -1;
-	} else {
-		ret = 0;
-	}
-
-	return ret;
-}
-
-void nrc_hif_resume_tx(struct nrc_hif_device *dev, int mode)
-{
-	complete_all(&dev->sleep_done);
-}
-
-void nrc_hif_suspend_tx(struct nrc_hif_device *dev, int mode)
-{
-	reinit_completion(&dev->sleep_done);
-}
-#endif
 /* HAL Wrapper Functions for ops pattern consistency */
 int nrc_hal_start(void)
 {
@@ -883,39 +840,59 @@ int nrc_hal_start(void)
 	if (ret == 0) {
 		hdev->started = true;
 
-		/* Allocate wakeup pin GPIO if power save mode requires it */
-		if (NRC_PARAM_POWER_SAVE(hdev) >= NRC_PS_DEEPSLEEP_TIM ||
-		    NRC_PARAM_IDLE_MODE(hdev)) {
-			int wakeup_gpio = NRC_PARAM_POWER_SAVE_GPIO(hdev, 0);
-			if (wakeup_gpio > 0) {
-				ret = nrc_hif_ops_gpio_alloc(wakeup_gpio,
-							     "nrc-wakeup");
-				if (ret) {
-					ERR_HIF("Failed to allocate wakeup GPIO %d: %d",
-						wakeup_gpio, ret);
-					nrc_hif_ops_stop();
-					hdev->started = false;
-					return ret;
-				}
-				hdev->wakeup_gpio_allocated = true;
-				INFO_HIF(
-					"Wakeup GPIO %d allocated successfully",
-					wakeup_gpio);
-			}
+		ret = nrc_hal_claim_wake_line(hdev);
+		if (ret) {
+			nrc_hif_ops_stop();
+			hdev->started = false;
 		}
 	}
 
 	return ret;
 }
 
+/**
+ * nrc_hal_claim_wake_line - Claim the host wake GPIO, driven active while running
+ * @hdev: HIF device structure
+ *
+ * Return: 0 on success, negative errno on failure.
+ */
+int nrc_hal_claim_wake_line(struct nrc_hif_device *hdev)
+{
+	int wakeup_gpio = NRC_PARAM_POWER_SAVE_GPIO(hdev, 0);
+	int ret;
+
+	if (wakeup_gpio <= 0 ||
+	    (NRC_PARAM_POWER_SAVE(hdev) < NRC_PS_DEEPSLEEP_TIM &&
+	     !NRC_PARAM_IDLE_MODE(hdev)))
+		return 0;
+
+	if (!hdev->wakeup_gpio_allocated) {
+		ret = nrc_hif_ops_gpio_alloc(wakeup_gpio, "nrc-wakeup");
+		if (ret) {
+			ERR_HIF("Failed to allocate wakeup GPIO %d: %d",
+				wakeup_gpio, ret);
+			return ret;
+		}
+		hdev->wakeup_gpio_allocated = true;
+		INFO_HIF("Wakeup GPIO %d allocated", wakeup_gpio);
+	}
+	nrc_hif_ops_gpio_set(wakeup_gpio,
+			     NRC_PARAM_POWER_SAVE_GPIO(hdev, 2) ? 1 : 0);
+	return 0;
+}
+
 int nrc_hal_stop(struct nrc_hif_device *hdev)
 {
+	int ret;
+
 	if (!hdev) {
 		ERR_HIF("Invalid HIF device");
 		return -EINVAL;
 	}
 
 	DBG_HIF("stop()");
+
+	nrc_ps_twt_deinit(hdev);
 
 	/* Ensure device is awake before stopping (HAL Master responsibility)
 	 * This MUST be done before stopping operations to ensure physical signal can be sent.
@@ -930,6 +907,13 @@ int nrc_hal_stop(struct nrc_hif_device *hdev)
 	if (hdev->wakeup_gpio_allocated) {
 		int wakeup_gpio = NRC_PARAM_POWER_SAVE_GPIO(hdev, 0);
 		if (wakeup_gpio > 0) {
+			/*
+			 * The wake above left the line asserted, and a freed
+			 * output keeps its level: the module would then wake
+			 * right after every deep sleep entry for as long as the
+			 * line stays unclaimed (e.g. a later run on another pin).
+			 */
+			nrc_ps_wake_gpio_release(hdev);
 			nrc_hif_ops_gpio_free(wakeup_gpio);
 			hdev->wakeup_gpio_allocated = false;
 			INFO_HIF("Wakeup GPIO %d freed", wakeup_gpio);
@@ -944,7 +928,10 @@ int nrc_hal_stop(struct nrc_hif_device *hdev)
 
 	hdev->started = false;
 
-	return nrc_hif_ops_stop();
+	ret = nrc_hif_ops_stop();
+	/* no FW event (TWT_SERVICE/QUIET) can re-arm the TWT works now */
+	nrc_ps_twt_deinit(hdev);
+	return ret;
 }
 
 /* ===========================================================================

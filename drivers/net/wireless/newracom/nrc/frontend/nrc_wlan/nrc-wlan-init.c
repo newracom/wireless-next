@@ -16,9 +16,11 @@
 #include "nrc-debug.h"
 
 /* Common directory headers - Interfaces */
+#include "nrc-hal-core-callback.h"
 #include "nrc-hal-core-interface.h"
 #include "nrc-ps-common.h"
 #include "nrc-hif.h"
+#include "nrc-layers.h"
 
 /* Local module headers */
 #include "nrc-wlan-post-init.h"
@@ -26,13 +28,13 @@
 #include "nrc-wlan-callback.h"
 #include "nrc-wlan-hal-init.h"
 
-static int nrc_wlan_module_init(void)
+/* Attach to the HAL: runs from nrc_hal_register_frontend() or HAL attach */
+static int nrc_wlan_attach(struct nrc_hif_device *hdev)
 {
 	int ret;
 
-
 	/* Early HAL initialization from WLAN layer */
-	ret = nrc_wlan_hal_early_init();
+	ret = nrc_wlan_hal_early_init(hdev);
 	if (ret) {
 		ERR("Failed to perform early HAL initialization: %d", ret);
 		return ret;
@@ -59,61 +61,56 @@ static int nrc_wlan_module_init(void)
 	return 0;
 }
 
-static void nrc_wlan_module_exit(void)
+/* Detach from the HAL, before it or this module goes away */
+static void nrc_wlan_detach(struct nrc_hif_device *hdev)
 {
-	struct nrc_hif_device *hdev;
+	struct nrc *nw;
+
+	/* Unload begins: nrc_ps_dyn_start arms no timer */
+	nw = nrc_wlan_get_nw();
+	if (nw)
+		atomic_set(&nw->hw_unregistering, 1);
 
 	/* Ensure device is awake before cleanup */
-	hdev = nrc_hal_core_get_hdev();
-
-#ifdef CONFIG_SUPPORT_RECOVERY
-	/* Wait for any in-progress recovery restart to complete
-	 * before proceeding with module removal (mutual exclusion). */
-	if (hdev && hdev->restarting) {
-		INFO("Waiting for recovery restart to complete...");
-		if (wait_for_completion_timeout(&hdev->restart_done,
-						msecs_to_jiffies(10000)) == 0) {
-			WRN("Recovery restart timeout, proceeding with cleanup");
-		}
-	}
-#endif
-
-	if (hdev && !NRC_PS_IS_AWAKE(hdev)) {
+	if (!NRC_PS_IS_AWAKE(hdev)) {
 		DBG_PS("WLAN exit: Device not awake, requesting wake");
 		nrc_hal_ops_ps_request_wake(2000, NRC_PS_REASON_HAL_SHUTDOWN);
 	}
 
-	nrc_wlan_post_hal_cleanup(false);
-
+	/* Stop the HAL's events first: the cleanup below tears down netlink,
+	 * the TX tasklet and the mac80211 hw that the RX and TX-status
+	 * handlers use, and unregistering waits for a handler still running.
+	 * Frames that arrive from here on are dropped by the HAL. */
 	nrc_wlan_callback_cleanup();
+
+	nrc_wlan_post_hal_cleanup(false);
 
 	nrc_wlan_hal_early_cleanup();
 
 	INFO_WLAN("NRC WLAN Frontend subsystem cleaned up");
 }
 
+static const struct nrc_hal_frontend_ops nrc_wlan_fe_ops = {
+	.attach = nrc_wlan_attach,
+	.detach = nrc_wlan_detach,
+};
+
 /**
  * nrc_wlan_init - Initialize NRC WLAN frontend module
  *
+ * Attaches now if the HAL is attached, else when it is.
+ *
  * Returns: 0 on success, negative error code on failure
  */
-static int __init nrc_wlan_init(void)
+int __init nrc_wlan_init(void)
 {
-	return nrc_wlan_module_init();
+	return nrc_hal_register_frontend(NRC_FRONTEND_WLAN, &nrc_wlan_fe_ops);
 }
 
 /**
  * nrc_wlan_exit - Cleanup NRC WLAN frontend module
  */
-static void __exit nrc_wlan_exit(void)
+void nrc_wlan_exit(void)
 {
-	nrc_wlan_module_exit();
+	nrc_hal_unregister_frontend(NRC_FRONTEND_WLAN, &nrc_wlan_fe_ops);
 }
-
-module_init(nrc_wlan_init);
-module_exit(nrc_wlan_exit);
-
-MODULE_DESCRIPTION("Newracom NRC WLAN Frontend Driver");
-MODULE_AUTHOR("Newracom, Inc.");
-MODULE_LICENSE("Dual BSD/GPL");
-MODULE_VERSION("1.0");
