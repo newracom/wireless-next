@@ -94,11 +94,7 @@ static void nrc_mac_rx_fictitious_ps_poll_response(struct ieee80211_vif *vif)
 	struct ieee80211_hdr_3addr *nullfunc;
 	struct ieee80211_rx_status *status;
 
-#if KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE
 	skb = ieee80211_nullfunc_get(nw->hw, vif, vif->bss_conf.link_id, false);
-#else
-	skb = ieee80211_nullfunc_get(nw->hw, vif, false);
-#endif
 	if (!skb)
 		return;
 
@@ -394,12 +390,8 @@ static unsigned long sta_max_idle_keep_alive(struct nrc_vif *i_vif)
 
 	DBG_MAC("%s: sending a keep-alive (QoS Null Frame)", __func__);
 	/* Send a Null frame as a keep alive frame */
-#if KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE
 	skb = ieee80211_nullfunc_get(hw, i_sta->vif,
 				     i_sta->vif->bss_conf.link_id, false);
-#else
-	skb = ieee80211_nullfunc_get(hw, i_sta->vif, false);
-#endif
 	if (!skb)
 		goto done;
 	skb_put(skb, 2);
@@ -408,11 +400,7 @@ static unsigned long sta_max_idle_keep_alive(struct nrc_vif *i_vif)
 	qosnullfunc->qc = cpu_to_le16(7);
 	skb_set_queue_mapping(skb, IEEE80211_AC_VO);
 
-#ifdef NRC_USE_BSS_CHAN_CONF
 	chanctx_conf = rcu_dereference(i_sta->vif->bss_conf.chanctx_conf);
-#else
-	chanctx_conf = rcu_dereference(i_sta->vif->chanctx_conf);
-#endif /* ifdef NRC_USE_BSS_CHAN_CONF */
 	if (!chanctx_conf)
 		goto drop;
 

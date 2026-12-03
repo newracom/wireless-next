@@ -10,7 +10,6 @@
 #include <linux/seq_file.h>
 #include <linux/math64.h>
 #include <linux/spi/spi.h>
-#include <linux/version.h>
 #include <linux/debugfs.h>
 
 /* Local module headers */

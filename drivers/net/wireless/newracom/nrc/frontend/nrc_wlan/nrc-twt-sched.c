@@ -6,7 +6,6 @@
 /* Linux kernel headers */
 #include <linux/kernel.h>
 #include <linux/ktime.h>
-#include <linux/version.h>
 #include <linux/bitfield.h>
 
 /* Linux networking headers */
@@ -631,13 +630,8 @@ struct nrc_twt_sched *nrc_twt_sched_init(struct nrc *nw, u64 sp, u32 num,
 
 	twt_sched->entries = entries;
 
-#if KERNEL_VERSION(6, 15, 0) <= LINUX_VERSION_CODE
-	hrtimer_setup(&twt_sched->timer, twt_sched_timer_handler,
-		      CLOCK_BOOTTIME, HRTIMER_MODE_REL);
-#else
 	hrtimer_init(&twt_sched->timer, CLOCK_BOOTTIME, HRTIMER_MODE_REL);
 	twt_sched->timer.function = twt_sched_timer_handler;
-#endif
 
 	twt_sched->get_tsf_wq = alloc_workqueue("get_tsf_wq", WQ_HIGHPRI, 0);
 	if (twt_sched->get_tsf_wq == NULL) {

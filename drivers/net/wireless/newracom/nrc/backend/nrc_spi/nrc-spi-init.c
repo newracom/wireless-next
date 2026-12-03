@@ -32,63 +32,12 @@
 #include "nrc-spi-hif-ops.h"
 #include "nrc-spi-gpio.h"
 
-#ifndef NRC_SPI_USE_DT
-/* The device this module made, until it is deleted */
-static struct spi_device *g_spi_dev;
-static DEFINE_MUTEX(g_spi_dev_lock);
-
-/* A controller deletes its devices when it goes away: forget ours then */
-static int nrc_cspi_bus_notify(struct notifier_block *nb, unsigned long action,
-			       void *data)
-{
-	int ret = NOTIFY_DONE;
-
-	if (action != BUS_NOTIFY_DEL_DEVICE)
-		return NOTIFY_DONE;
-
-	mutex_lock(&g_spi_dev_lock);
-	if (g_spi_dev && data == &g_spi_dev->dev) {
-		g_spi_dev = NULL;
-		ret = NOTIFY_OK;
-	}
-	mutex_unlock(&g_spi_dev_lock);
-	return ret;
-}
-
-static struct notifier_block nrc_cspi_bus_nb = {
-	.notifier_call = nrc_cspi_bus_notify,
-};
-
-/*
- * Delete the device unless its controller already has. Left open: a controller
- * removed at the same moment (nrc_spi and the controller unloaded together)
- * can delete it between the check and the unregister.
- */
-static void nrc_cspi_delete_device(void)
-{
-	struct spi_device *spi;
-
-	mutex_lock(&g_spi_dev_lock);
-	spi = spi_dev_get(g_spi_dev);
-	g_spi_dev = NULL;
-	mutex_unlock(&g_spi_dev_lock);
-
-	if (spi && device_is_registered(&spi->dev))
-		spi_unregister_device(spi);
-	spi_dev_put(spi);
-}
-#endif
 
 /* SPI device ID table */
 static const struct spi_device_id nrc_spi_id[] = {{NRC_DRIVER_NAME, 0}, {}};
 MODULE_DEVICE_TABLE(spi, nrc_spi_id);
 
-/*
- * struct nrc_spi_priv::reset_gpio only exists on NRC_SPI_USE_DT builds, so
- * every access to it has to be compiled out elsewhere.  Wrap it here once so
- * the reset path below stays free of preprocessor conditionals.
- */
-#if defined(NRC_SPI_USE_DT)
+/* DT reset line (reset-gpios), NULL when the device tree names none */
 static inline bool nrc_dt_reset_present(struct nrc_spi_priv *priv)
 {
 	return priv->reset_gpio != NULL;
@@ -98,16 +47,6 @@ static inline void nrc_dt_reset_set(struct nrc_spi_priv *priv, int value)
 {
 	gpiod_set_value_cansleep(priv->reset_gpio, value);
 }
-#else
-static inline bool nrc_dt_reset_present(struct nrc_spi_priv *priv)
-{
-	return false;
-}
-
-static inline void nrc_dt_reset_set(struct nrc_spi_priv *priv, int value)
-{
-}
-#endif
 
 /*
  * Reset the chip once at probe so that it starts ROM boot from a known state.
@@ -236,14 +175,8 @@ err_wakeup:
 /**
  * nrc_cspi_remove - SPI device remove function
  * @spi: SPI device to remove
- *
- * Returns: 0 on older kernels, void on newer kernels
  */
-#if KERNEL_VERSION(5, 18, 0) > LINUX_VERSION_CODE
-static int nrc_cspi_remove(struct spi_device *spi)
-#else
 static void nrc_cspi_remove(struct spi_device *spi)
-#endif
 {
 	struct nrc_spi_priv *priv;
 
@@ -258,11 +191,7 @@ static void nrc_cspi_remove(struct spi_device *spi)
 	priv = spi_get_drvdata(spi);
 	if (!priv) {
 		WARN_SPI("SPI device data is NULL");
-#if KERNEL_VERSION(5, 18, 0) > LINUX_VERSION_CODE
-		return 0;
-#else
 		return;
-#endif
 	}
 
 	/* Force IRQ cleanup if the frontend was not stopped first (e.g. SPI
@@ -296,9 +225,6 @@ static void nrc_cspi_remove(struct spi_device *spi)
 	nrc_cspi_free(priv);
 
 	INFO("NRC SPI device removed successfully");
-#if KERNEL_VERSION(5, 18, 0) > LINUX_VERSION_CODE
-	return 0;
-#endif
 }
 
 /* SPI driver structure */
@@ -321,32 +247,11 @@ static struct spi_driver nrc_cspi_driver = {
  */
 int __init nrc_cspi_init(void)
 {
-#ifndef NRC_SPI_USE_DT
-	struct spi_device *spi;
-#endif
 	int ret = 0;
 
 	/* Initialize SPI parameters */
 	nrc_spi_params_init();
 
-#ifndef NRC_SPI_USE_DT
-	ret = bus_register_notifier(&spi_bus_type, &nrc_cspi_bus_nb);
-	if (ret)
-		return ret;
-
-	/* Created unlocked: adding it calls the bus notifiers, ours takes the lock */
-	spi = nrc_create_spi_device();
-	if (spi == ERR_PTR(-EBUSY))
-		INFO("SPI%d.%d already exists (DT): binding to it",
-		     nrc_spi_bus_num, nrc_spi_cs_num);
-	else if (IS_ERR(spi))
-		WARN_SPI("no SPI device: nothing attaches until a reload with its controller up");
-	if (IS_ERR(spi))
-		spi = NULL;
-	mutex_lock(&g_spi_dev_lock);
-	g_spi_dev = spi;
-	mutex_unlock(&g_spi_dev_lock);
-#endif
 
 	/* The HAL attaches from probe; no device means nothing attaches */
 	ret = spi_register_driver(&nrc_cspi_driver);
@@ -359,10 +264,6 @@ int __init nrc_cspi_init(void)
 	return 0;
 
 delete_device:
-#ifndef NRC_SPI_USE_DT
-	nrc_cspi_delete_device();
-	bus_unregister_notifier(&spi_bus_type, &nrc_cspi_bus_nb);
-#endif
 	return ret;
 }
 
@@ -371,9 +272,5 @@ delete_device:
  */
 void nrc_cspi_exit(void)
 {
-#ifndef NRC_SPI_USE_DT
-	nrc_cspi_delete_device();
-	bus_unregister_notifier(&spi_bus_type, &nrc_cspi_bus_nb);
-#endif
 	spi_unregister_driver(&nrc_cspi_driver);
 }

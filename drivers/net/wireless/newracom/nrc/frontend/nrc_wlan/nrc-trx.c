@@ -1596,7 +1596,7 @@ static int rx_h_action(struct nrc_trx_data *rx)
 	if (unlikely(mgmt->u.action.category != WLAN_CATEGORY_S1G))
 		return 0;
 
-	/* Currently, No use twt ops of the mac80211 upper layer that is supported from version 5.15.56 */
+	/* The driver handles TWT action frames itself instead of the mac80211 TWT ops */
 	switch (mgmt->u.action.u.chan_switch
 			.action_code) { /* same struct format */
 	case WLAN_S1G_TWT_SETUP: /* 6 */

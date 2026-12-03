@@ -16,10 +16,7 @@
 #include <linux/mutex.h>
 #include <linux/skbuff.h>
 #include <linux/spi/spi.h>
-#include <linux/version.h>
-#if KERNEL_VERSION(6, 6, 0) <= LINUX_VERSION_CODE
 #include <linux/gpio/consumer.h>
-#endif
 
 /* Common directory headers - Core */
 #include "nrc.h"
@@ -189,13 +186,8 @@ static int spi_hif_start(struct nrc_hif_device *hdev)
 			goto kill_kthread;
 		}
 	} else if (spi->irq >= 0) {
-#ifdef NRC_SPI_USE_DT
 		/* DT provides IRQ trigger configuration */
 		unsigned long irq_flags = IRQF_ONESHOT;
-#else
-		/* Non-DT: specify trigger type explicitly */
-		unsigned long irq_flags = IRQF_TRIGGER_HIGH | IRQF_ONESHOT;
-#endif
 		if (!priv->irq_requested) {
 			ret = request_threaded_irq(spi->irq, NULL, nrc_spi_irq,
 						   irq_flags, "nrc-spi-irq",

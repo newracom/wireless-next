@@ -8,12 +8,7 @@
 /* Linux kernel headers */
 #include <linux/kernel.h>
 #include <linux/module.h>
-#include <linux/version.h>
-#if KERNEL_VERSION(6, 12, 0) <= LINUX_VERSION_CODE
-#include <linux/unaligned.h>
-#else
 #include <asm/unaligned.h>
-#endif
 
 /* Linux networking headers */
 #include <net/mac80211.h>
@@ -619,11 +614,7 @@ static void nrc_wim_event_enqueue(struct nrc *nw, struct ieee80211_vif *vif,
 
 static bool _nrc_vif_csa_active(struct ieee80211_vif *vif)
 {
-#ifdef NRC_USE_BSS_CHAN_CONF
 	return vif->bss_conf.csa_active;
-#else
-	return vif->csa_active;
-#endif
 }
 
 static bool _nrc_has_ap_vif(struct nrc *nw)
@@ -729,12 +720,7 @@ static int nrc_wlan_handle_wim_event(struct nrc_hal_event_data *hal_event)
 	case WIM_EVENT_CSA:
 		DBG_MAC("WLAN: Processing WIM_EVENT_CSA");
 		if (vif) {
-			/* ieee80211_csa_finish() takes a link id from 6.9 on. */
-#if KERNEL_VERSION(6, 9, 0) <= LINUX_VERSION_CODE
-			ieee80211_csa_finish(vif, 0);
-#else
 			ieee80211_csa_finish(vif);
-#endif
 		}
 		break;
 
@@ -760,12 +746,8 @@ static int nrc_wlan_handle_wim_event(struct nrc_hal_event_data *hal_event)
 				ieee80211_connection_loss(vif);
 				break;
 			}
-#if KERNEL_VERSION(6, 7, 0) <= LINUX_VERSION_CODE
 			ieee80211_chswitch_done(vif, true,
 						vif->bss_conf.link_id);
-#else
-			ieee80211_chswitch_done(vif, true);
-#endif
 		}
 		break;
 

@@ -58,13 +58,8 @@ static struct nrc *nrc_nw;
  */
 static DEFINE_MUTEX(nrc_nl_mutex);
 
-#ifdef NRC_SUPPORT_SPLIT_OPS_NETLINK
 static int nrc_nl_pre_doit(const struct genl_split_ops *ops,
 			   struct sk_buff *skb, struct genl_info *info)
-#else
-static int nrc_nl_pre_doit(const struct genl_ops *ops, struct sk_buff *skb,
-			   struct genl_info *info)
-#endif
 {
 	struct nrc *nw = nrc_nw;
 	int ret = 0;
@@ -87,13 +82,8 @@ static int nrc_nl_pre_doit(const struct genl_ops *ops, struct sk_buff *skb,
 	return ret;
 }
 
-#ifdef NRC_SUPPORT_SPLIT_OPS_NETLINK
 static void nrc_nl_post_doit(const struct genl_split_ops *ops,
 			     struct sk_buff *skb, struct genl_info *info)
-#else
-static void nrc_nl_post_doit(const struct genl_ops *ops, struct sk_buff *skb,
-			     struct genl_info *info)
-#endif
 {
 	struct nrc *nw = nrc_nw;
 
@@ -195,33 +185,17 @@ static const struct nla_policy nl_umac_policy[NL_WFA_CAPI_ATTR_LAST] = {
 	[NL_RELAY_MAC] = {.type = NLA_BINARY, .len = ETH_ALEN},
 };
 
-/*
- * Joining a group needs CAP_NET_ADMIN. 6.8 checks GENL_MCAST_CAP_NET_ADMIN
- * and no longer looks at GENL_UNS_ADMIN_PERM, so test for the new flag
- * first; older kernels with per-group flags check GENL_UNS_ADMIN_PERM.
- * 5.10 has no per-group flags at all, so below 5.15 (the first LTS known
- * to carry them) nothing is asked for and the groups stay open.
- */
-#if defined(GENL_MCAST_CAP_NET_ADMIN)
-#define NRC_NL_MCGRP_FLAGS GENL_MCAST_CAP_NET_ADMIN
-#elif KERNEL_VERSION(5, 15, 0) <= LINUX_VERSION_CODE
-#define NRC_NL_MCGRP_FLAGS GENL_UNS_ADMIN_PERM
-#endif
-
+/* Joining the response and log groups needs CAP_NET_ADMIN */
 static const struct genl_multicast_group nl_umac_mcast_grps[] = {
 	[NL_MCGRP_WFA_CAPI_RESPONSE] =
 		{
 			.name = "response",
-#ifdef NRC_NL_MCGRP_FLAGS
-			.flags = NRC_NL_MCGRP_FLAGS,
-#endif
+			.flags = GENL_MCAST_CAP_NET_ADMIN,
 		},
 	[NL_MCGRP_NRC_LOG] =
 		{
 			.name = "nrc-log",
-#ifdef NRC_NL_MCGRP_FLAGS
-			.flags = NRC_NL_MCGRP_FLAGS,
-#endif
+			.flags = GENL_MCAST_CAP_NET_ADMIN,
 		},
 	[NL_MCGRP_NRC_CHMGR] =
 		{
@@ -241,9 +215,7 @@ static struct genl_family nrc_nl_fam = {
 	.post_doit = nrc_nl_post_doit,
 	.mcgrps = nl_umac_mcast_grps,
 	.n_mcgrps = ARRAY_SIZE(nl_umac_mcast_grps),
-#if KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE
 	.resv_start_op = NL_APF_GET_PACKET_FILTER + 1,
-#endif
 };
 
 void nrc_netlink_rx(struct nrc *nw, struct sk_buff *skb, u8 subtype)
@@ -475,19 +447,11 @@ static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 	 * Bound the copy by the destination buffer size, not the
 	 * caller-supplied source length, to avoid a stack overflow.
 	 */
-#if KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE
 	nla_strscpy(param_name, info->attrs[NL_HALOW_PARAM_NAME],
 		    sizeof(param_name));
 
 	nla_strscpy(str_value, info->attrs[NL_HALOW_PARAM_STR_VAL],
 		    sizeof(str_value));
-#else
-	nla_strlcpy(param_name, info->attrs[NL_HALOW_PARAM_NAME],
-		    sizeof(param_name));
-
-	nla_strlcpy(str_value, info->attrs[NL_HALOW_PARAM_STR_VAL],
-		    sizeof(str_value));
-#endif
 
 	DBG_CAPI("%s(name:\"%s\",val:\"%s\")", __func__, param_name, str_value);
 
@@ -706,19 +670,11 @@ static int capi_sta_set_11n(struct sk_buff *skb, struct genl_info *info)
 	 * Bound the copy by the destination buffer size, not the
 	 * caller-supplied source length, to avoid a stack overflow.
 	 */
-#if KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE
 	nla_strscpy(param_name, info->attrs[NL_WFA_CAPI_PARAM_NAME],
 		    sizeof(param_name));
 
 	nla_strscpy(str_value, info->attrs[NL_WFA_CAPI_PARAM_STR_VAL],
 		    sizeof(str_value));
-#else
-	nla_strlcpy(param_name, info->attrs[NL_WFA_CAPI_PARAM_NAME],
-		    sizeof(param_name));
-
-	nla_strlcpy(str_value, info->attrs[NL_WFA_CAPI_PARAM_STR_VAL],
-		    sizeof(str_value));
-#endif
 
 	DBG_CAPI("%s(name:\"%s\",val:\"%s\")", __func__, param_name, str_value);
 
@@ -2386,10 +2342,11 @@ static int nrc_auto_ba_toggle(struct sk_buff *skb, struct genl_info *info)
  */
 #define NRC_NL_OP(_cmd, _doit, ...)                                         \
 	{ .cmd = (_cmd), .doit = (_doit), .flags = GENL_ADMIN_PERM,        \
-	  NRC_GENL_OP_POLICY(nl_umac_policy), __VA_ARGS__ }
+	  .policy = nl_umac_policy, __VA_ARGS__ }
 #define NRC_NL_OP_NOSTRICT(_cmd, _doit)                                     \
 	{ .cmd = (_cmd), .doit = (_doit), .flags = GENL_ADMIN_PERM,        \
-	  NRC_GENL_OP_POLICY_NOSTRICT(nl_umac_policy) }
+	  .policy = nl_umac_policy,                       \
+	  .validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP }
 
 static const struct genl_ops nl_umac_nl_ops[] = {
 	NRC_NL_OP_NOSTRICT(NL_WFA_CAPI_SEND_ADDBA, capi_sta_send_addba),

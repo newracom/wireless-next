@@ -215,11 +215,7 @@ static struct ieee80211_sta *ext_find_peer(struct ieee80211_vif *vif,
 					   const u8 *addr)
 {
 	if (vif->type == NL80211_IFTYPE_STATION) {
-#ifdef NRC_USE_VIF_CFG
 		if (!vif->cfg.assoc)
-#else
-		if (!vif->bss_conf.assoc)
-#endif
 			return NULL;
 		if (addr && !ether_addr_equal(addr, vif->bss_conf.bssid))
 			return NULL;
@@ -268,11 +264,7 @@ EXPORT_SYMBOL(nrc_wlan_tx_ba_session);
 #if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static struct ieee80211_chanctx_conf *ext_vif_chanctx(struct ieee80211_vif *vif)
 {
-#ifdef NRC_USE_BSS_CHAN_CONF
 	return rcu_dereference(vif->bss_conf.chanctx_conf);
-#else
-	return rcu_dereference(vif->chanctx_conf);
-#endif
 }
 
 /**
@@ -295,11 +287,7 @@ int nrc_wlan_send_null_data(struct nrc *nw)
 
 	rcu_read_lock();
 	sta = ieee80211_find_sta(vif, vif->bss_conf.bssid);
-#if KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE
 	b = ieee80211_nullfunc_get(nw->hw, vif, vif->bss_conf.link_id, false);
-#else
-	b = ieee80211_nullfunc_get(nw->hw, vif, false);
-#endif
 	if (!b)
 		goto unlock;
 	/* Track FRAME SKB allocation (TX path) */

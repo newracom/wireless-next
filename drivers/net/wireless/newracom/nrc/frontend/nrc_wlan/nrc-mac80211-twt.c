@@ -7,7 +7,6 @@
 
 /* Linux kernel headers */
 #include <linux/kernel.h>
-#include <linux/version.h>
 #include <linux/bitfield.h>
 
 /* Linux networking headers */

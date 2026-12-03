@@ -533,12 +533,11 @@ static u32 nrc_skb_append_tx_info(struct nrc_hif_device *hdev, u16 aid,
 	p->after_dtim = !!(txi->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM);
 	p->no_ack = !!(txi->flags & IEEE80211_TX_CTL_NO_ACK);
 	p->eosp = 0;
-	/*
-	 * mac80211 sets IEEE80211_TX_CTL_INJECTED on monitor (radiotap)
-	 * injection. 5.8 to 5.11 also set it on control port frames (EAPOL),
-	 * always together with the internal IEEE80211_TX_INTFL_NL80211_FRAME_TX,
-	 * which the monitor path never sets; those must not go out unencrypted.
-	 * From 5.12 they carry only IEEE80211_TX_INTFL_NL80211_FRAME_TX.
+	/* mac80211 sets IEEE80211_TX_CTL_INJECTED on monitor (radiotap)
+	 * injection only; control port frames (EAPOL) carry the internal
+	 * IEEE80211_TX_INTFL_NL80211_FRAME_TX instead, which the monitor
+	 * path never sets. Requiring the former without the latter keeps
+	 * control port frames from being sent as injected.
 	 */
 	p->inject = frame_injection ||
 		    (txi->flags & (IEEE80211_TX_CTL_INJECTED |

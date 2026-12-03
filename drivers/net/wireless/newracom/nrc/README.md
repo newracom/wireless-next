@@ -1,226 +1,132 @@
 <!-- SPDX-License-Identifier: BSD-3-Clause-Clear -->
 
-# nrc_modular
+# Newracom NRC7394 802.11ah (HaLow) driver
 
-Three-layer modular architecture for Newracom NRC WiFi chipsets with SPI interface.
+Three-layer modular Linux kernel driver for the Newracom NRC7394 Wi-Fi HaLow
+(IEEE 802.11ah / S1G) chipset attached over SPI.
 
----
+This directory contains the driver source only. Firmware, board-data files,
+userland tools, test packages and developer documentation are distributed
+separately.
 
-## Knowledge Base (Documentation Vault)
+## Modules
 
-This project uses a structured documentation vault. All technical specifications and state machine definitions are interconnected.
-
-Entry Point: [[docs/000_Index|Documentation Index]]
-
-(Use Obsidian, VS Code, or any Markdown previewer to navigate the technical base)
-
-### Modular Design Concepts
-
-* Strict Layer Separation: Frontend (Protocols), HAL (Control/Routing), and Backend (Physical Bus) are completely decoupled.
-* Operational Capability Levels: Driver lifecycle is managed by operational levels (DRV_STATE) from INIT(0) to PS(5), ensuring safe state transitions.
-
----
-
-## Quick Start
-
-### 1. Build
-
-```bash
-# Build all modules
-make
+```
+  nrc_spi.ko  ->  nrc_core.ko  ->  nrc_wlan.ko   (mac80211 frontend)
+  (backend)       (HAL)              -> nrc_wlan_ext.ko (optional extension)
+                                   nrc-mcp.ko    (optional MCP frontend)
 ```
 
-### 2. Manual Installation (Detailed Parameters)
+| Module      | Layer    | Role                                                  |
+|-------------|----------|-------------------------------------------------------|
+| nrc_spi     | Backend  | C-SPI transport, slot/credit management, GPIO (reset, wakeup, IRQ) |
+| nrc_core    | HAL      | Firmware lifecycle, WIM protocol, power-save state machine, board data |
+| nrc_wlan    | Frontend | mac80211 driver: STA/AP, S1G, TWT, power save          |
+| nrc_wlan_ext| Frontend | Optional extension of nrc_wlan: vendor generic netlink interface, packet filter (APF) |
+| nrc-mcp     | Frontend | Optional management/control-plane netlink interface   |
 
-Load the modules in sequence with these practical parameters. This matches the behavior of the automated scripts:
+Layers communicate only through the interface and callback structures
+declared in `common/`; no layer includes another layer's private headers.
 
-```bash
-# 1. Backend: SPI Interface Configuration
-sudo insmod nrc_spi.ko \
-    hifspeed=20000000 \
-    spi_bus_num=0 \
-    spi_cs_num=0 \
-    spi_gpio_irq=5 \
-    spi_polling_interval=0
+## Directory layout
 
-# 2. HAL: Core layer
-sudo insmod nrc_core.ko
-
-# 3. Frontend: WLAN (WiFi) Configuration
-sudo insmod nrc_wlan.ko \
-    fw_name=uni_s1g.bin \
-    bd_name=nrc7394_bd.dat \
-    nrc_country_code=US \
-    power_save=0 \
-    idle_mode=0 \
-    set_cca_threshold=-75 \
-    ampdu_mode=2 \
-    sw_enc=0 \
-    debug_level=2
-
-# 4. Optional: its extension, the netlink interface of cli_app and the Web UI
-sudo insmod nrc_wlan_ext.ko
+```
+nrc/
+├── Kconfig                 CONFIG_NRC7394 and its CONFIG_NRC7394_* options
+├── Makefile                Kbuild entry (recurses into the layers below)
+├── common/                 Shared headers and cross-layer interfaces
+├── backend/
+│   ├── dts/                Example device-tree overlay
+│   └── nrc_spi/            SPI backend module
+├── hal/
+│   └── nrc_core/           HAL core module
+└── frontend/
+    ├── nrc_wlan/           mac80211 frontend module
+    │   └── ext/            WLAN extension module (optional)
+    └── nrc_mcp/            MCP frontend module (optional)
 ```
 
-### 3. Automated Startup (via nrc_pkg)
+## Kernel configuration
 
-On a board where the package is installed, the stack's start script loads this driver with its firmware, configuration and network interfaces (the managed install runs it from `halow.target`; `install.sh --no-services` leaves it to you). The modular driver is its default (`stack=modular`).
-
-**Station (STA) Mode:**
-
-```bash
-# Usage: sudo ./start.py [sta_type] [security] [country]
-# Type 0 = STA, Security 0 = Open
-cd /usr/lib/halow/core && sudo ./start.py 0 0 US
+```
+Device Drivers -> Network device support -> Wireless LAN
+  -> Newracom NRC7394 802.11ah HaLow driver (modular)   [CONFIG_NRC7394=m]
+     -> NRC7394 MCP Frontend (nrc_mcp.ko)                [CONFIG_NRC7394_MCP]
+     -> NRC7394 WLAN extension (nrc_wlan_ext.ko)         [CONFIG_NRC7394_WLAN_EXT]
+     -> Enable debug support                             [CONFIG_NRC7394_DEBUG]
+     -> IBSS (ad-hoc) mode                               [CONFIG_NRC7394_IBSS]
+     -> TX power set by iw/iwconfig                      [CONFIG_NRC7394_IW_TXPOWER]
 ```
 
-**Access Point (AP) Mode:**
-
-```bash
-# Type 1 = AP, Security 0 = Open
-cd /usr/lib/halow/core && sudo ./start.py 1 0 US
-```
-
----
-
-## Architecture Overview
-
-```text
-+-------------------------------------+
-|     Frontend Layer (Choose One)     |
-|  +--------------+---------------+   |
-|  | nrc_wlan.ko  |  nrc_mcp.ko   |   |
-|  | MAC80211 WiFi|  Management   |   |
-|  |  (Standard)  |  (Optional)   |   |
-|  +------+-------+---------------+   |
-|  | nrc_wlan_ext.ko (optional):  |   |
-|  | its netlink interface        |   |
-|  +------------------------------+   |
-+-----------------+-------------------+
-                  |
-                  v
-+-------------------------------------+
-|         HAL Layer (Required)        |
-|          nrc_core.ko                |
-|   Hardware Abstraction & Core       |
-+-----------------+-------------------+
-                  |
-                  v
-+-------------------------------------+
-|       Backend Layer (Required)      |
-|          nrc_spi.ko                 |
-|      SPI Hardware Interface         |
-+-------------------------------------+
-```
-
----
-
-## Directory Structure
-
-```text
-nrc_modular/
-|-- README.md                   # This file
-|-- Kconfig                     # Kernel configuration options
-|-- Makefile                    # Main build system
-|
-|-- docs/                       # Documentation Vault
-|   |-- 000_Index.md            # Vault Entry Point (Index)
-|   |-- dev-overview-architecture.md
-|   |-- dev-fw-lifecycle.md
-|   `-- ...
-|
-|-- common/                     # Shared headers (Constants, Types)
-|-- backend/                    # Backend Layer (SPI)
-|-- hal/                        # HAL Layer (Core)
-|-- frontend/                   # Frontend Layer (WLAN/MCP)
-`-- scripts/                    # Utility scripts (Debug, Deploy, Test) - repository only
-```
-
----
-
-## Documentation
-
-### User Documentation
-
-| Document | Description |
-|----------|-------------|
-| [[docs/user-debug|user-debug.md]] | Debug interface usage, debug.sh script, debugfs (repository only - not in a package) |
-| [[docs/user-kernel-integration|user-kernel-integration.md]] | Integrating driver into kernel tree, Kconfig |
-
-### Developer Documentation
-
-| Document | Description |
-|----------|-------------|
-| [[docs/dev-overview-architecture|dev-overview-architecture.md]] | System architecture, module structure, data paths |
-| [[docs/dev-layer-wlan|dev-layer-wlan.md]] | WLAN frontend - IEEE 802.11, TX/RX, credit management |
-| [[docs/dev-layer-mcp|dev-layer-mcp.md]] | MCP frontend - Custom protocol, netlink channels |
-| [[docs/dev-layer-hal|dev-layer-hal.md]] | HAL core - HIF protocol, packet routing, WIM |
-| [[docs/dev-layer-spi|dev-layer-spi.md]] | SPI backend - Physical interface, slot management |
-| [[docs/dev-power-management|dev-power-management.md]] | Power management - States, sleep/wake flows |
-| [[docs/dev-fw-lifecycle|dev-fw-lifecycle.md]] | Firmware lifecycle - Load, start, restart flows |
-
----
+Dependencies: `CONFIG_MAC80211`, `CONFIG_SPI`, `CONFIG_FW_LOADER`.
 
 ## Building
 
-### Native Build
+The driver is built by the kernel build system (Kbuild) like any other
+in-tree driver; there is no separate out-of-tree build.
 
-```bash
-# Auto-detect architecture
-make
-
-# Cross-compile for ARM64
-make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+```sh
+make menuconfig                                  # enable CONFIG_NRC7394=m
+make -j$(nproc) modules
 ```
 
----
+To rebuild only this directory in a configured tree:
 
-## Installation
-
-### Automated Deployment
-
-From the repository (`scripts/` is not in a package; a package's `install.sh`
-builds and installs the modules itself):
-
-```bash
-# Deploy to target device via SSH
-./scripts/build-tools/deploy-modules.sh <user>@<board-ip>
+```sh
+make -j$(nproc) M=drivers/net/wireless/newracom/nrc modules
 ```
 
-### Manual Installation (Load Order)
+If the tree's configuration does not select the driver, the options can be
+given on the command line instead:
 
-```bash
-sudo insmod nrc_spi.ko          # 1. Backend
-sudo insmod nrc_core.ko         # 2. HAL
-sudo insmod nrc_wlan.ko         # 3. WLAN Frontend
-sudo insmod nrc_wlan_ext.ko     # 4. Optional: its extension (cli_app, Web UI)
+```sh
+make -j$(nproc) M=drivers/net/wireless/newracom/nrc \
+     CONFIG_NRC7394=m CONFIG_NRC7394_MCP=m CONFIG_NRC7394_WLAN_EXT=m modules
 ```
 
----
+`CONFIG_NRC7394_DEBUG=y` enables the driver's debug output and the
+debug-only interfaces; the kernel's own debug-info options control symbols.
+
+## Firmware and board data
+
+The driver loads its firmware and board-data files through the kernel
+firmware loader (`request_firmware()`), so they must be present under
+`/lib/firmware`. The file names are given by the `fw_name` and `bd_name`
+module parameters of the frontend module (`nrc_wlan` or `nrc-mcp`). The firmware files themselves are
+not part of this tree.
+
+## Loading
+
+The modules are loaded in dependency order. With the modules installed,
+`modprobe` resolves the chain automatically:
+
+```sh
+modprobe nrc_wlan          # loads nrc_spi -> nrc_core -> nrc_wlan
+modprobe nrc_wlan_ext      # optional WLAN extension
+modprobe nrc-mcp           # optional MCP frontend
+```
+
+Module parameters can be set on the command line or in `/etc/modprobe.d/`.
+Use `modinfo nrc_spi`, `modinfo nrc_core` and `modinfo nrc_wlan` to list the
+available parameters.
+
+Unload in reverse order:
+
+```sh
+modprobe -r nrc_wlan_ext   # if loaded
+modprobe -r nrc_wlan       # or nrc-mcp
+modprobe -r nrc_core
+modprobe -r nrc_spi
+```
 
 ## Debugging
 
-### Debug Interface
+Runtime debug controls are exposed through debugfs: the SPI, HAL core and
+MCP layers under `/sys/kernel/debug/nrc/<spi device>/`, the mac80211
+frontend under its wiphy directory `/sys/kernel/debug/ieee80211/phyN/`
+(for example `debug_mask` and `skb_stats`).
+Kernel log output can be followed with `dmesg -wH`.
 
-```bash
-# Use the integrated debug tool (repository only: scripts/ is not in a package)
-sudo ./scripts/debug/debug.sh status
-sudo ./scripts/debug/debug.sh mask preset verbose
+## License
 
-# Monitor kernel log
-dmesg -wH
-```
-
-See [[docs/user-debug|User Debug Guide]] for comprehensive instructions (repository only - not in a package).
-
----
-
-## Supported Platforms
-
-* Raspberry Pi 4 (ARM64)
-* Linux kernel 5.10+ (Tested on 5.10.17, 6.12.47)
-* Requirements: CONFIG_CFG80211=m, CONFIG_MAC80211=m, CONFIG_SPI=y
-
----
-
-Copyright (c) 2016-2024 Newracom, Inc.
+See the SPDX identifiers and license headers in the individual source files.

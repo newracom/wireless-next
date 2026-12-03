@@ -15,14 +15,9 @@
 #include <linux/smp.h>
 #include <linux/spi/spi.h>
 #include <linux/wait.h>
-#include <linux/version.h>
 
-/* Assembly headers - compatibility for different kernel versions */
-#if KERNEL_VERSION(6, 12, 0) <= LINUX_VERSION_CODE
-#include <linux/unaligned.h>
-#else
+/* Architecture headers */
 #include <asm/unaligned.h>
-#endif
 
 /* Common directory headers - Core */
 #include "nrc.h"
@@ -1990,7 +1985,6 @@ static int nrc_cspi_hw_reset(struct nrc_spi_priv *priv)
 	 * chip at base 512, so the same physical pin is 516 there; boards on
 	 * such kernels use the device tree instead.
 	 */
-#if defined(NRC_SPI_USE_DT)
 	if (priv->reset_gpio) {
 		/* Assert (active low line, so a 1 here drives reset) */
 		gpiod_set_value_cansleep(priv->reset_gpio, 1);
@@ -1999,7 +1993,6 @@ static int nrc_cspi_hw_reset(struct nrc_spi_priv *priv)
 		INFO("Chip reset: hardware line (dt gpio)");
 		return 0;
 	}
-#endif
 	if (priv->reset_gpio_num < 0)
 		return -ENODEV;
 
@@ -2058,10 +2051,8 @@ static int nrc_cspi_reset_gpio_param_request(struct nrc_spi_priv *priv)
 
 	if (!priv || nrc_spi_reset_gpio < 0)
 		return 0; /* soft-reset: no param GPIO */
-#if defined(NRC_SPI_USE_DT)
 	if (priv->reset_gpio)
 		return 0; /* DT reset-gpios present, param ignored */
-#endif
 	desc = nrc_gpio_request(nrc_spi_reset_gpio, "nrc-reset");
 	if (IS_ERR(desc))
 		return PTR_ERR(desc);
@@ -2089,20 +2080,16 @@ int nrc_cspi_gpio_alloc(struct spi_device *spi)
 	struct gpio_desc *desc;
 	int ret;
 
-#if defined(NRC_SPI_USE_DT)
 	desc = devm_gpiod_get_optional(&spi->dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(desc)) {
 		ret = PTR_ERR(desc);
 		goto err;
 	}
 	((struct nrc_spi_priv *)(spi->dev.platform_data))->reset_gpio = desc;
-#endif
 
 	/*
-	 * Claim the reset GPIO named by the spi_reset_gpio module param.
-	 * With DT this is only the fallback for a missing reset-gpios; without
-	 * DT it is the only way to pick the reset GPIO at runtime, so the
-	 * request must not be tied to NRC_SPI_USE_DT.
+	 * Claim the reset GPIO named by the spi_reset_gpio module param, the
+	 * fallback for a device tree without reset-gpios.
 	 */
 	ret = nrc_cspi_reset_gpio_param_request(spi->dev.platform_data);
 	if (ret < 0)
@@ -2111,23 +2098,9 @@ int nrc_cspi_gpio_alloc(struct spi_device *spi)
 	/* Power save GPIO allocation moved to HAL initialization -
 	 * will be handled when power_save parameter is available via nw structure */
 
-#ifndef NRC_SPI_USE_DT /* spi->irq is real irq number, not gpio number by setting in dts */
-	if (nrc_spi_gpio_irq >= 0) {
-		/* Claim gpio used for irq */
-		desc = nrc_gpio_request(nrc_spi_gpio_irq, "nrc-spi-irq");
-		if (IS_ERR(desc)) {
-			ret = PTR_ERR(desc);
-			goto err_rst_free;
-		}
-		nrc_gpio_direction_input(nrc_spi_gpio_irq);
-	}
-#endif
 
 	return 0;
 
-#ifndef NRC_SPI_USE_DT
-err_rst_free:
-#endif
 err:
 	/* Safe when the param GPIO was never claimed (reset_gpio_num == -1) */
 	nrc_cspi_reset_gpio_param_free(spi->dev.platform_data);
@@ -2141,10 +2114,6 @@ void nrc_cspi_gpio_free(struct spi_device *spi)
 
 	/* Power save GPIO cleanup moved to HAL cleanup */
 
-#ifndef NRC_SPI_USE_DT /* spi->irq is real irq number, not gpio number by setting in dts */
-	if (nrc_spi_gpio_irq >= 0)
-		nrc_gpio_free(nrc_spi_gpio_irq);
-#endif
 }
 
 struct nrc_spi_priv *nrc_cspi_alloc(struct spi_device *dev)
@@ -2199,79 +2168,7 @@ void nrc_cspi_free(struct nrc_spi_priv *priv)
 
 /* spi_driver structure moved to nrc-spi-init.c */
 
-#ifndef NRC_SPI_USE_DT
-static struct spi_board_info bi = {
-	.modalias = NRC_DRIVER_NAME,
-	//	.chip_select = 0,
-	.mode = SPI_MODE_0,
-};
-#endif
 
-#ifndef NRC_SPI_USE_DT
-/*
- * Returns the new device, ERR_PTR(-EBUSY) when the chip select already has one
- * (made from a DT overlay: the driver binds to it), or another ERR_PTR when no
- * device was made.
- */
-struct spi_device *nrc_create_spi_device(void)
-{
-	struct spi_master *master;
-	struct spi_device *spi;
-	struct device *dev;
-	char name[32];
-	int waited_ms = 0;
-
-	/* Apply module parameters */
-	bi.bus_num = nrc_spi_bus_num;
-	bi.chip_select = nrc_spi_cs_num;
-	bi.irq = (nrc_spi_gpio_irq >= 0 && nrc_spi_polling_interval <= 0) ?
-			 gpio_to_irq(nrc_spi_gpio_irq) :
-			 -1;
-	bi.max_speed_hz = nrc_hifspeed;
-
-	/*
-	 * Find the spi master that our device is attached to. At boot nrc_spi
-	 * can load (/etc/modules) before udev has loaded and probed the
-	 * controller, and this path creates the device itself, so it needs the
-	 * controller now: wait up to 5 s.
-	 */
-	while (!(master = spi_busnum_to_master(nrc_spi_bus_num)) && waited_ms < 5000) {
-		msleep(100);
-		waited_ms += 100;
-	}
-	if (!master) {
-		ERR("Could not find spi master with the bus number %d.",
-		    nrc_spi_bus_num);
-		return ERR_PTR(-ENODEV);
-	}
-	if (waited_ms)
-		INFO("spi master %d appeared after %d ms", nrc_spi_bus_num, waited_ms);
-
-	/* Same name and check as spi_add_device(), before it logs an error */
-	snprintf(name, sizeof(name), "%s.%u", dev_name(&master->dev),
-		 bi.chip_select);
-	dev = bus_find_device_by_name(&spi_bus_type, NULL, name);
-	if (dev) {
-		put_device(dev);
-		spi_master_put(master);
-		return ERR_PTR(-EBUSY);
-	}
-
-	/* Instantiate and add a spi device; it holds its own controller
-	 * reference, so drop the one spi_busnum_to_master() returned */
-	spi = spi_new_device(master, &bi);
-	spi_master_put(master);
-	if (!spi) {
-		ERR("Failed to instantiate a new spi device.");
-		return ERR_PTR(-EIO);
-	}
-	nrc_dbg_init(&spi->dev);
-	INFO("SPI Device Created (bus_num:%d, cs_num:%u, irq_num:%d, max_speed:%u",
-	     spi->controller->bus_num, NRC_SPI_CS(spi),
-	     spi->irq, spi->max_speed_hz);
-	return spi;
-}
-#endif
 
 int nrc_hif_set_model_conf(struct nrc_hif_device *hdev, u16 chip_id)
 {
