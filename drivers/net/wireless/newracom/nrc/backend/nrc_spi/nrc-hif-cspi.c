@@ -1242,8 +1242,7 @@ DEVICE_READY:
 		 * until it is served. Each step of a wake comes within
 		 * NRC_PS_WAKE_STEP_MS (the core's wake watchdog) and renews the
 		 * hold; the hold ends on its own, so no path has to release it.
-		 * Without a wakeup source on the device (only ANDROID builds
-		 * register one) it does nothing.
+		 * Without a wakeup source on the device it does nothing.
 		 */
 		if (target_noti == TARGET_NOTI_REQUEST_FW_DOWNLOAD ||
 		    target_noti == TARGET_NOTI_FW_READY_FROM_PS)
