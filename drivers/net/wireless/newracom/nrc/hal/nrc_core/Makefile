@@ -5,18 +5,7 @@ ccflags-y += -DNRC_DBG_PREFIX=nrc_core_
 
 obj-$(CONFIG_NRC7394) += nrc_core.o
 
-nrc_core-y := hif.o \
-	      wim.o \
-	      nrc-init.o \
-	      nrc-bd.o \
-	      nrc-debug.o \
-	      nrc-hal-callback.o \
-	      nrc-hal-ops-impl.o \
-	      nrc-hal-export.o \
-	      nrc-fw.o \
-	      nrc-hal-init.o \
-	      nrc-tx.o \
-	      nrc-ps.o \
-	      nrc-trx-stats.o \
-	      nrc-recovery.o \
-	      nrc-hal-module.o
+# Objects of this layer (objs.mk, shared with assembly/layers.mk)
+nrc_layer_dir := $(dir $(lastword $(MAKEFILE_LIST)))
+include $(nrc_layer_dir)objs.mk
+nrc_core-y := $(NRC_CORE_OBJS) nrc-hal-module.o

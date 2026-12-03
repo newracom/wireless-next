@@ -8,28 +8,63 @@ config NRC7394
 	depends on MAC80211 && SPI && FW_LOADER
 	select WANT_DEV_COREDUMP
 	help
-	  Enable support for Newracom NRC7394 Wi-Fi HaLow (802.11ah)
-	  chipset using a modular three-layer architecture:
-	  - Backend Layer: SPI hardware interface (nrc_spi.ko)
-	  - HAL Layer: Hardware abstraction and core functions (nrc_core.ko)
-	  - Frontend Layer: MAC80211 interface (nrc_wlan.ko)
-
-	  The driver is implemented using mac80211 and communicates
-	  with the device over the C-SPI host interface.
+	  Enable support for the Newracom NRC7394 Wi-Fi HaLow (802.11ah)
+	  chipset. The driver uses mac80211 and talks to the device over
+	  the C-SPI host interface. It is made of layers (SPI backend, HAL
+	  core, mac80211 frontend); "Module layout" below selects how they
+	  are packed into kernel modules.
 
 	  To compile this driver as modules, choose M here.
 
 if NRC7394
 
+choice
+	prompt "Module layout"
+	default NRC7394_LAYERS_3
+	help
+	  How the driver layers are packed into kernel modules. The code
+	  is the same in every layout; only the module set, the module
+	  names used by modprobe and the prefix of the module parameters
+	  differ.
+
+	  If unsure, choose three layers.
+
+config NRC7394_LAYERS_3
+	bool "Three layers: nrc_spi, nrc_core, nrc_wlan"
+	help
+	  One module per layer: nrc_spi.ko (SPI backend), nrc_core.ko
+	  (HAL core) and nrc_wlan.ko (mac80211 frontend), with the
+	  optional nrc_wlan_ext.ko (NRC7394_WLAN_EXT) and nrc-mcp.ko
+	  (NRC7394_MCP). Each layer can be reloaded on its own.
+
+config NRC7394_LAYERS_2
+	bool "Two layers: nrc_spi with the HAL core, nrc_wlan"
+	help
+	  The SPI backend and the HAL core in one module, nrc_spi.ko,
+	  with nrc_wlan.ko (mac80211 frontend) and the optional
+	  nrc_wlan_ext.ko (NRC7394_WLAN_EXT) and nrc-mcp.ko
+	  (NRC7394_MCP) as in the three-layer layout.
+
+config NRC7394_LAYERS_1
+	bool "One module: nrc"
+	help
+	  Every layer in one module, nrc.ko: SPI backend, HAL core,
+	  mac80211 frontend and the MCP frontend, and the WLAN
+	  extension when NRC7394_WLAN_EXT is set. The MCP frontend is
+	  always included in this layout.
+
+endchoice
+
 config NRC7394_MCP
-	tristate "NRC7394 MCP Frontend (nrc_mcp.ko)"
+	tristate "NRC7394 MCP frontend (nrc-mcp.ko)" if !NRC7394_LAYERS_1
 	depends on NRC7394
 	default y
 	help
-	  Optional MCP frontend layer.
-	  This provides specialized management interface for ESL.
+	  MCP frontend layer, a specialized management interface for ESL.
+	  It is built as nrc-mcp.ko in the three- and two-layer layouts.
+	  The one-module layout always includes it in nrc.ko, and this
+	  option has no prompt there.
 
-	  Only enable if you need MCP functionality.
 	  If unsure, say Y.
 
 config NRC7394_WLAN_EXT

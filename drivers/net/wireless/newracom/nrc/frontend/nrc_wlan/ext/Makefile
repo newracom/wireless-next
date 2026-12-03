@@ -12,7 +12,7 @@ ccflags-y += -DNRC_DBG_PREFIX=nrc_wlan_ext_
 
 obj-$(CONFIG_NRC7394_WLAN_EXT) += nrc_wlan_ext.o
 
-nrc_wlan_ext-y := nrc-netlink.o \
-		  nrc-apf.o \
-		  nrc-wlan-ext-init.o \
-		  nrc-wlan-ext-module.o
+# Objects of this module (objs.mk, shared with assembly/layers.mk)
+nrc_layer_dir := $(dir $(lastword $(MAKEFILE_LIST)))
+include $(nrc_layer_dir)objs.mk
+nrc_wlan_ext-y := $(NRC_WLAN_EXT_OBJS) nrc-wlan-ext-module.o

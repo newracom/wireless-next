@@ -5,11 +5,7 @@ ccflags-y += -DNRC_DBG_PREFIX=nrc_mcp_
 
 obj-$(CONFIG_NRC7394_MCP) += nrc-mcp.o
 
-nrc-mcp-y := nrc-netlink-driver.o \
-	     nrc-log.o \
-	     nrc-debug.o \
-	     nrc-mcp-callback.o \
-	     nrc-mcp-params.o \
-	     nrc-mcp-transmit.o \
-	     nrc-mcp-init.o \
-	     nrc-mcp-module.o
+# Objects of this layer (objs.mk, shared with assembly/layers.mk)
+nrc_layer_dir := $(dir $(lastword $(MAKEFILE_LIST)))
+include $(nrc_layer_dir)objs.mk
+nrc-mcp-y := $(NRC_MCP_OBJS) nrc-mcp-module.o

@@ -5,12 +5,7 @@ ccflags-y += -DNRC_DBG_PREFIX=nrc_spi_
 
 obj-$(CONFIG_NRC7394) += nrc_spi.o
 
-nrc_spi-y := nrc-hif-cspi.o \
-	     nrc-spi-hif-ops.o \
-	     nrc-spi-gpio.o \
-	     nrc-debug.o \
-	     nrc-spi-callback.o \
-	     nrc-spi-device.o \
-	     nrc-spi-params.o \
-	     nrc-spi-init.o \
-	     nrc-spi-module.o
+# Objects of this layer (objs.mk, shared with assembly/layers.mk)
+nrc_layer_dir := $(dir $(lastword $(MAKEFILE_LIST)))
+include $(nrc_layer_dir)objs.mk
+nrc_spi-y := $(NRC_SPI_OBJS) nrc-spi-module.o
