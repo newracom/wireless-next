@@ -31,5 +31,7 @@ void nrc_hif_mcp_work(struct work_struct *work);
 
 void nrc_tx_flush_wq(struct nrc_hif_device *hdev);
 void nrc_tx_cleanup_queues(void);
+bool nrc_hal_tx_has_pending(void);
+int nrc_hal_tx_flush(int timeout_ms);
 
 #endif /* __NRC_TX_H__ */

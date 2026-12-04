@@ -14,22 +14,23 @@ struct bss_max_idle_period_ie {
 	u8 idle_option;
 } __packed;
 
-static inline u32 ieee80211_usf_to_sf(u8 usf)
+static inline u32 nrc_usf_to_sf(u8 usf)
 {
 	return (usf == 1) ? 10 : (usf == 2) ? 1000 : (usf == 3) ? 10000 : 1;
 }
 
-struct ieee80211_sta *ieee80211_find_all_sta(struct ieee80211_vif *vif,
-					     u8 *adddr);
+struct ieee80211_sta *nrc_find_all_sta(struct ieee80211_vif *vif,
+				       u8 *adddr);
 
-u8 *ieee80211_append_ie(struct sk_buff *skb, u8 eid, u8 len);
+u8 *nrc_append_ie(struct sk_buff *skb, u8 eid, u8 len);
 
-struct sk_buff *ieee80211_deauth_get(struct ieee80211_hw *hw, u8 *da, u8 *sa,
-				     u8 *bssid, __le16 reason, struct ieee80211_sta *sta, bool tosta);
+struct sk_buff *nrc_deauth_get(struct ieee80211_hw *hw, u8 *da, u8 *sa,
+			       u8 *bssid, __le16 reason, struct ieee80211_sta *sta,
+			       bool tosta);
 
-void ieee80211_iterate_active_netdev(struct ieee80211_hw *hw,
-				     void (*iterator)(void *data,
-						      struct net_device *dev),
-				     void *data);
+void nrc_iterate_active_netdev(struct ieee80211_hw *hw,
+			       void (*iterator)(void *data,
+						struct net_device *dev),
+			       void *data);
 
 #endif

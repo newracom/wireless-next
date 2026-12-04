@@ -19,21 +19,29 @@ struct nrc_spi_device_info {
 	struct device *dev;
 	void *priv; /* SPI private data */
 	struct nrc_hif_ops *ops; /* HIF operations */
+	struct dentry *debugfs; /* nrc/<dev>/ debugfs directory */
 	bool initialized; /* Device initialization status */
+	bool core_attached; /* The HAL is attached to this device */
 };
 
-/* SPI Device Registration Interface */
-/* These functions are implemented in SPI backend and exported for HAL usage */
-extern struct nrc_spi_device_info *nrc_spi_get_device_info(void);
-extern bool nrc_spi_is_device_available(void);
+/*
+ * The HAL attaches to the SPI device through these ops: attach runs when both
+ * the device is probed and the HAL is registered, whichever comes last, and
+ * detach before either goes away. Both run under the backend's device lock, so
+ * they must not call back into nrc_spi_(un)register_core().
+ */
+struct nrc_spi_core_ops {
+	int (*attach)(const struct nrc_spi_device_info *info);
+	void (*detach)(const struct nrc_spi_device_info *info);
+};
+
+int nrc_spi_register_core(const struct nrc_spi_core_ops *ops);
+void nrc_spi_unregister_core(const struct nrc_spi_core_ops *ops);
 
 /* Backend Core References Interface */
 /* Function to set HAL core references in backend module - called by HAL */
 extern void nrc_backend_set_hal_core_refs(struct nrc_hif_device *hdev);
-
-/* SPI Device Information Access Interface */
-/* Function to get chip ID from SPI device - called by HAL */
-extern u16 nrc_spi_get_chip_id(void);
+void nrc_backend_clear_hal_core_refs(struct nrc_hif_device *hdev);
 
 /* Forward declaration */
 extern struct nrc_hif_device *nrc_hal_core_get_hdev(void);
@@ -126,6 +134,13 @@ static inline bool nrc_hif_ops_fw_is_boot(void)
 	return (hdev && hdev->hif_ops && hdev->hif_ops->fw_is_boot) ?
 		       hdev->hif_ops->fw_is_boot(hdev) :
 		       false;
+}
+
+static inline void nrc_hif_ops_check_fw_lost(void)
+{
+	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
+	if (hdev && hdev->hif_ops && hdev->hif_ops->check_fw_lost)
+		hdev->hif_ops->check_fw_lost(hdev);
 }
 
 /* Generic GPIO Operations */

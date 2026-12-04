@@ -10,7 +10,6 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
-#include <linux/platform_device.h>
 
 /* Common directory headers - Core */
 #include "nrc.h"
@@ -32,18 +31,6 @@
 #include "nrc-init.h"
 #include "wim.h"
 
-/* Global HAL operations */
-extern struct nrc_hal_ops *g_hal_ops;
-extern struct mutex hal_ops_mutex;
-
-/* Global network device (set by WLAN layer) */
-extern struct nrc *g_nw_from_wlan;
-extern struct mutex nw_mutex;
-
-/* Platform device for HAL */
-extern struct platform_device *nrc_hal_device;
-extern struct platform_driver nrc_hal_driver;
-
 /**
  * nrc_hal_core_get_ops - Get HAL operations
  *
@@ -51,33 +38,9 @@ extern struct platform_driver nrc_hal_driver;
  */
 struct nrc_hal_ops *nrc_hal_core_get_ops(void)
 {
-	return READ_ONCE(g_hal_ops);
+	return READ_ONCE(nrc_g_hal_ops);
 }
 EXPORT_SYMBOL(nrc_hal_core_get_ops);
-
-/**
- * nrc_hal_core_is_init - Check if HAL core is initialized
- *
- * Returns: true if initialized, false otherwise
- */
-bool nrc_hal_core_is_init(void)
-{
-	return (nrc_hal_device != NULL && nrc_spi_get_device_info() != NULL);
-}
-EXPORT_SYMBOL(nrc_hal_core_is_init);
-
-/**
- * nrc_hal_core_get_dev - Get HAL platform device
- *
- * Returns: platform device pointer or NULL
- */
-struct device *nrc_hal_core_get_dev(void)
-{
-	if (nrc_hal_device)
-		return &nrc_hal_device->dev;
-	return NULL;
-}
-EXPORT_SYMBOL(nrc_hal_core_get_dev);
 
 /**
  * nrc_hal_core_get_nw - Get network device from WLAN layer
@@ -86,7 +49,7 @@ EXPORT_SYMBOL(nrc_hal_core_get_dev);
  */
 struct nrc *nrc_hal_core_get_nw(void)
 {
-	return READ_ONCE(g_nw_from_wlan);
+	return READ_ONCE(nrc_g_nw_from_wlan);
 }
 EXPORT_SYMBOL(nrc_hal_core_get_nw);
 
@@ -97,9 +60,7 @@ EXPORT_SYMBOL(nrc_hal_core_get_nw);
  */
 struct nrc_hif_device *nrc_hal_core_get_hdev(void)
 {
-	if (nrc_hal_device)
-		return platform_get_drvdata(nrc_hal_device);
-	return NULL;
+	return READ_ONCE(nrc_hal_hdev);
 }
 EXPORT_SYMBOL(nrc_hal_core_get_hdev);
 
@@ -122,9 +83,9 @@ int nrc_hal_core_nw_init(struct nrc *nw, struct nrc_hif_device *hdev)
 
 	if (nw) {
 		/* Set network device reference for HAL access */
-		mutex_lock(&nw_mutex);
-		g_nw_from_wlan = nw;
-		mutex_unlock(&nw_mutex);
+		mutex_lock(&nrc_nw_mutex);
+		nrc_g_nw_from_wlan = nw;
+		mutex_unlock(&nrc_nw_mutex);
 
 		/* Link network device with HIF device */
 		nw->hdev = hdev;
@@ -141,9 +102,9 @@ int nrc_hal_core_nw_init(struct nrc *nw, struct nrc_hif_device *hdev)
 	ret = nrc_hal_fw_init(hdev);
 	if (ret) {
 		ERR("Failed to initialize HAL firmware: %d", ret);
-		mutex_lock(&nw_mutex);
-		g_nw_from_wlan = NULL;
-		mutex_unlock(&nw_mutex);
+		mutex_lock(&nrc_nw_mutex);
+		nrc_g_nw_from_wlan = NULL;
+		mutex_unlock(&nrc_nw_mutex);
 		return ret;
 	}
 
@@ -175,14 +136,16 @@ void nrc_hal_core_nw_cleanup(struct nrc_hif_device *hdev, struct nrc *nw)
 		DBG_HIF("Clearing network device reference (frontend unloading)");
 		hdev->nw = NULL;
 
-		mutex_lock(&nw_mutex);
-		if (g_nw_from_wlan == nw) {
-			g_nw_from_wlan = NULL;
-		}
-		mutex_unlock(&nw_mutex);
+		mutex_lock(&nrc_nw_mutex);
+		if (nrc_g_nw_from_wlan == nw)
+			nrc_g_nw_from_wlan = NULL;
+		mutex_unlock(&nrc_nw_mutex);
 	}
 
-	/* Decrement frontend count and check if this is the last frontend */
+	/*
+	 * The last frontend stops the HW. hdev->fe_attached (nrc-hal-init.c)
+	 * counts the same frontends for their names and BD: keep both in step.
+	 */
 	count = atomic_dec_return(&hdev->frontend_count);
 
 	if (count < 0) {
@@ -197,9 +160,9 @@ void nrc_hal_core_nw_cleanup(struct nrc_hif_device *hdev, struct nrc *nw)
 		DBG_HIF("Last frontend exiting, stopping HAL and hardware");
 		nrc_nw_stop();
 
-		mutex_lock(&nw_mutex);
-		g_nw_from_wlan = NULL;
-		mutex_unlock(&nw_mutex);
+		mutex_lock(&nrc_nw_mutex);
+		nrc_g_nw_from_wlan = NULL;
+		mutex_unlock(&nrc_nw_mutex);
 
 		DBG_HIF("HAL cleanup completed (last frontend unloaded)");
 	} else {

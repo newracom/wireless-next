@@ -48,10 +48,4 @@ struct nrc_trx_handler {
 /* Match all VIF types */
 #define NL80211_IFTYPE_ALL (BIT(NUM_NL80211_IFTYPES) - 1)
 
-/* Handler arrays - defined in nrc-trx.c */
-extern const struct nrc_trx_handler nrc_tx_handlers[];
-extern const struct nrc_trx_handler nrc_rx_handlers[];
-extern const int nrc_tx_handlers_count;
-extern const int nrc_rx_handlers_count;
-
 #endif /* _NRC_TRX_HANDLER_H_ */

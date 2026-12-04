@@ -6,8 +6,8 @@
 /* Linux kernel headers */
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/etherdevice.h>
 #include <linux/firmware.h>
-#include <linux/version.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -24,9 +24,11 @@
 
 /* Local module headers */
 #include "nrc-fw.h"
+#include "nrc-trx-stats.h"
 #include "nrc-vendor.h"
 #include "wim.h"
 #include "hif.h"
+#include "nrc-debug.h"
 
 #define BOOT_START_ADDR (0x10480000)
 #define DL_START_ADDR (0x10400000)
@@ -161,6 +163,22 @@ static void fw_send_info(struct nrc_hif_device *hdev, const u8 *data,
 	NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_ND_WIM, false, false);
 }
 
+/* A WIM reply in the RX slot is parsed only within its own hif->len;
+ * a reply rejected here, before any TLV is read, is counted in @drop and
+ * logged (rate-limited) like a TLV the wrapper rejects */
+static bool nrc_fw_reply_len_ok(const struct hif *hif, size_t min_len,
+				atomic_t *drop)
+{
+	if (hif->len >= min_len &&
+	    hif->len <= RX_SLOT_SIZE - sizeof(struct hif))
+		return true;
+	atomic_inc(drop);
+	pr_warn_ratelimited("nrc: FW reply length %u outside %zu..%zu\n",
+			    hif->len, min_len,
+			    RX_SLOT_SIZE - sizeof(struct hif));
+	return false;
+}
+
 #define FW_GET_RETRY 1
 #define FW_GET_DELAY 10
 
@@ -207,15 +225,22 @@ static int fw_get_info(struct nrc_hif_device *hdev, uint32_t *version,
 	while (i < FW_GET_RETRY) {
 		msleep(FW_GET_DELAY);
 		nrc_hif_inc_slot_index(hdev, RX_SLOT, SLOT_TAIL);
-		nrc_hif_ops_read(buf, RX_SLOT_SIZE);
+		/* A failed read leaves buf stale: skip the round */
+		if (nrc_hif_ops_read(buf, RX_SLOT_SIZE) < 0)
+			goto retry;
 
 		hif = (struct hif *)buf;
-		if (hif->subtype == HIF_WIM_SUB_RESPONSE) {
+		if (hif->subtype == HIF_WIM_SUB_RESPONSE &&
+		    nrc_fw_reply_len_ok(hif, sizeof(struct wim) +
+						 sizeof(struct wim_tlv),
+						 &nrc_hal_drops.wim_tlv_drop)) {
 			wim = (void *)(hif + 1);
 			if (wim->cmd == WIM_CMD_REQ_FW) {
 				tlv = (struct wim_tlv *)(wim + 1);
-				if (tlv->t == WIM_TLV_FW_GET_INFO) {
-					memcpy(p, &tlv->v, tlv->l);
+				/* FW sets tlv->l: copy only a TLV that fits */
+				if (nrc_wim_tlv_get_exact_cnt(&nrc_hal_drops.wim_tlv_drop, tlv, (u8 *)(hif + 1) + hif->len,
+						    WIM_TLV_FW_GET_INFO, p,
+						    sizeof(*p))) {
 					*version = p->version;
 					*length = p->length;
 					*crc = p->crc;
@@ -224,6 +249,7 @@ static int fw_get_info(struct nrc_hif_device *hdev, uint32_t *version,
 				}
 			}
 		}
+retry:
 		ERR_FW("retry to get fw info(%d)", ++i);
 	}
 
@@ -243,9 +269,13 @@ static int fw_check_done(struct nrc_hif_device *hdev)
 
 	while (retry--) {
 		msleep(100);
-		nrc_hif_ops_read(buf, RX_SLOT_SIZE);
+		/* A failed read leaves buf stale: skip the round */
+		if (nrc_hif_ops_read(buf, RX_SLOT_SIZE) < 0)
+			continue;
 		hif = (struct hif *)buf;
-		if (hif->subtype == HIF_WIM_SUB_RESPONSE) {
+		if (hif->subtype == HIF_WIM_SUB_RESPONSE &&
+		    nrc_fw_reply_len_ok(hif, sizeof(struct wim),
+						 &nrc_hal_drops.wim_tlv_drop)) {
 			wim = (void *)(hif + 1);
 			if (wim->cmd == WIM_CMD_REQ_FW) {
 				INFO("FW update is done");
@@ -440,7 +470,7 @@ static bool fw_check_next_frag(struct nrc_hif_device *hdev,
 }
 
 /**
- * nrc_fw_download_with_protection - Download firmware with infinite loop protection
+ * fw_download_with_protection - Download firmware with infinite loop protection
  * @hdev: HIF device
  * @priv: Firmware private data
  * @to_xip: XIP mode flag
@@ -534,13 +564,16 @@ void nrc_fw_cleanup(struct nrc_fw_priv *priv)
  * Downloads firmware binary and optionally verifies FW is running.
  * When auto_verify=true, automatically sets FW state to LOADING/ACTIVE/FAILED.
  * This is an internal function.
+ *
+ * Returns: true if every chunk was handed to the target
  */
-static void fw_download(struct nrc_hif_device *hdev, bool to_xip,
+static bool fw_download(struct nrc_hif_device *hdev, bool to_xip,
 			uint32_t start_address, bool auto_verify)
 {
 	struct firmware *fw;
 	struct nrc_fw_priv *priv;
 	size_t frag_size;
+	bool done;
 	int ret;
 
 	/* Safety checks for module unload race condition */
@@ -548,7 +581,7 @@ static void fw_download(struct nrc_hif_device *hdev, bool to_xip,
 		ERR_FW("Cannot download FW: hdev=%p fw=%p priv=%p (module unloading?)",
 		       hdev, hdev ? hdev->fw.fw : NULL,
 		       hdev ? hdev->fw.priv : NULL);
-		return;
+		return false;
 	}
 
 	/* Set FW state to LOADING when auto_verify is enabled */
@@ -585,7 +618,7 @@ static void fw_download(struct nrc_hif_device *hdev, bool to_xip,
 	}
 
 	//if (!to_xip) // test for skip
-	fw_download_with_protection(hdev, priv, to_xip);
+	done = fw_download_with_protection(hdev, priv, to_xip);
 
 	/* Built-in verification: reset credit and check FW ready */
 	if (auto_verify && !to_xip) {
@@ -597,9 +630,13 @@ static void fw_download(struct nrc_hif_device *hdev, bool to_xip,
 			atomic_set(&hdev->fw.state, NRC_FW_FAILED);
 		} else {
 			atomic_set(&hdev->fw.state, NRC_FW_ACTIVE);
+			/* Verified running: it is on the chip (see nrc_fw.loaded) */
+			WRITE_ONCE(hdev->fw.loaded, true);
 			DBG_FW("FW download and verification completed successfully");
 		}
 	}
+
+	return done;
 }
 
 static bool fw_check_file(struct nrc_hif_device *hdev, char *name)
@@ -733,20 +770,63 @@ static int fw_wait_ready(struct nrc_hif_device *hdev, int wait_ms,
 		}
 		msleep(wait_ms);
 	}
-	ERR_FW("FW ready check failed after %d retries", retry_cnt);
+	ERR_FW("FW ready check failed after %d retries (hw=%s)", retry_cnt,
+	       nrc_fw_state_str(nrc_hif_ops_fw_state()));
+	return -ETIMEDOUT;
+}
+
+/**
+ * fw_wait_rom - Wait until the bootloader is up to take a download
+ * @hdev: HIF device structure
+ * @wait_ms: how long to wait
+ *
+ * On a deep sleep wake the ucode first raises EIRQ for its BIT1 handshake,
+ * and that IRQ can already read msg[3] = 0xDC with the chip still in ucode
+ * (EIRQ status 0, RX queue not armed). A download started on it lands
+ * before remap_and_reset(): the first chunks are lost and the bootloader
+ * then waits for an image that never completes. sw_id reads the bootloader
+ * magic only once the ROM runs.
+ *
+ * Returns: 0 when the bootloader answers, -ETIMEDOUT otherwise
+ */
+static int fw_wait_rom(struct nrc_hif_device *hdev, int wait_ms)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(wait_ms);
+	int polls = 0;
+
+	do {
+		polls++;
+		if (nrc_hif_ops_fw_is_boot()) {
+			DBG_FW("bootloader ready (%d polls)", polls);
+			return 0;
+		}
+		usleep_range(1000, 2000);
+	} while (time_before(jiffies, end));
+
+	ERR_FW("bootloader not ready %d ms after 0xDC (%d polls)", wait_ms,
+	       polls);
 	return -ETIMEDOUT;
 }
 
 /**
  * fw_download_to_ram - Download firmware to RAM
  * @hdev: HIF device structure
+ * @verify: poll the target until the new image reports itself loaded
  *
  * Internal function for RAM firmware download.
  * Used by both initial boot and PS wake scenarios.
  *
+ * Only the initial boot verifies. A 0xDC reload (deep sleep wake, WDT) runs
+ * in the SPI IRQ thread, and the image it boots announces itself with a
+ * target notification (0xEC FW_READY_FROM_PS, 0x9D FW_READY_FROM_WDT) — the
+ * same signal nrc.ko waits for. Polling fw_is_loaded() here would hold the
+ * IRQ thread for 5 s and mark the reload FAILED before that notification
+ * could be read; the PS wake watchdog (nrc-ps.c) covers an image that
+ * never announces itself.
+ *
  * Returns: 0 on success, negative error code on failure
  */
-static int fw_download_to_ram(struct nrc_hif_device *hdev)
+static int fw_download_to_ram(struct nrc_hif_device *hdev, bool verify)
 {
 	int ret = -1;
 	unsigned long start_jiffies = jiffies;
@@ -780,14 +860,24 @@ static int fw_download_to_ram(struct nrc_hif_device *hdev)
 	}
 
 	if (fw_check_file(hdev, hdev->params->fw_name)) {
-		/* auto_verify=true: built-in FW state management, credit reset, and ready check */
-		fw_download(hdev, false, FW_START_ADDR, true);
-#if !defined(CONFIG_FW_LOAD_ONCE)
+		if (verify) {
+			/* auto_verify=true: built-in FW state management, credit reset, and ready check */
+			fw_download(hdev, false, FW_START_ADDR, true);
+		} else {
+			bool done = false;
+
+			atomic_set(&hdev->fw.state, NRC_FW_LOADING);
+			if (fw_wait_rom(hdev, 1000) == 0)
+				done = fw_download(hdev, false, FW_START_ADDR,
+						   false);
+			nrc_hif_reset_slot_credit();
+			atomic_set(&hdev->fw.state,
+				   done ? NRC_FW_ACTIVE : NRC_FW_FAILED);
+		}
 		if (hdev->fw.fw)
 			release_firmware(hdev->fw.fw);
 		hdev->fw.fw = NULL;
-#endif
-		DBG_FW("FW download done (wait=%lums)",
+		DBG_FW("FW download done (wait=%ums)",
 		       jiffies_to_msecs(jiffies - start_jiffies));
 		ret = atomic_read(&hdev->fw.state) == NRC_FW_ACTIVE ? 0 : -EIO;
 	} else {
@@ -814,8 +904,13 @@ int nrc_fw_load(struct nrc_hif_device *hdev)
 
 	INFO("Loading FW...");
 
+	/* New FW epoch: liveness counters (and the mcp_active latch) restart
+	 * with the chip, or a pre-reboot latch would misread the configless
+	 * silence after a WDT recovery as a dead firmware. */
+	nrc_trx_stats_reset();
+
 	/* Load firmware to RAM */
-	ret = fw_download_to_ram(hdev);
+	ret = fw_download_to_ram(hdev, true);
 	if (ret != 0) {
 		return ret;
 	}
@@ -831,13 +926,15 @@ int nrc_fw_load(struct nrc_hif_device *hdev)
  * @hdev: HIF device structure
  *
  * Lightweight firmware reload for power save wake scenarios.
- * Only performs RAM download, no XIP fusing.
+ * Only performs RAM download, no XIP fusing, no ready poll: the reloaded
+ * image reports with 0xEC/0x9D (see fw_download_to_ram).
  *
- * Returns: 0 on success, negative error code on failure
+ * Returns: 0 when the image was handed over, negative error code on failure
  */
 int nrc_fw_reload(struct nrc_hif_device *hdev)
 {
-	return fw_download_to_ram(hdev);
+	nrc_trx_stats_reset(); /* new FW epoch (see nrc_fw_load) */
+	return fw_download_to_ram(hdev, false);
 }
 
 int nrc_fw_fusing(struct nrc_hif_device *hdev)
@@ -889,20 +986,36 @@ int nrc_fw_fusing(struct nrc_hif_device *hdev)
 
 static bool fw_has_macaddr_param(struct nrc_hif_device *hdev, uint8_t *dev_mac)
 {
+	const char *param = hdev->params->macaddr;
+	u8 mac[ETH_ALEN];
 	int res;
 
-	// if (macaddr[0] == ':')
-	if (!hdev->params->macaddr ||
-	    (unsigned long)hdev->params->macaddr < PAGE_SIZE ||
-	    hdev->params->macaddr[0] == ':')
+	if (!param || (unsigned long)param < PAGE_SIZE || param[0] == '\0' ||
+	    param[0] == ':')
 		return false;
 
-	// res = sscanf(macaddr, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
-	res = sscanf(hdev->params->macaddr, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
-		     &dev_mac[0], &dev_mac[1], &dev_mac[2], &dev_mac[3],
-		     &dev_mac[4], &dev_mac[5]);
+	/*
+	 * dev_mac is the live VIF0 address (wiphy->addresses points at it once
+	 * registered), so parse into a local buffer and copy only an accepted
+	 * value. A rejected one would otherwise survive an FW restart, which
+	 * does not re-run nrc_register_hw().
+	 */
+	res = sscanf(param, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", &mac[0], &mac[1],
+		     &mac[2], &mac[3], &mac[4], &mac[5]);
+	if (res != 6) {
+		WARN_FW("macaddr=%s is not in xx:xx:xx:xx:xx:xx form, ignoring it",
+			param);
+		return false;
+	}
 
-	return (res == 6);
+	if (!is_valid_ether_addr(mac)) {
+		WARN_FW("macaddr=%pM is not a valid unicast address, ignoring it",
+			mac);
+		return false;
+	}
+
+	memcpy(dev_mac, mac, ETH_ALEN);
+	return true;
 }
 
 /****************************************************************************
@@ -918,23 +1031,33 @@ static bool fw_has_macaddr_param(struct nrc_hif_device *hdev, uint8_t *dev_mac)
  *	VIF0 = macaddr1 with private bit / VIF1 = macaddr1
  *
  *	Case4: macaddr0,macaddr1 are both not written in Serial Flash
- *	VIF0/VIF1 = generated macaddr by Host(RP)
+ *	VIF0/VIF1 = random address chosen by the host
+ *
+ *	An address that is not a valid unicast address counts as not written.
  *
  * Returns : NONE
  *****************************************************************************/
 static void fw_set_macaddr(struct nrc_hif_device *hdev, struct wim_ready *ready)
 {
+	bool has[NR_NRC_VIF];
 	int i;
 
-	for (i = 0; i < NR_NRC_VIF; i++)
+	for (i = 0; i < NR_NRC_VIF; i++) {
 		hdev->has_macaddr[i] = true;
+		has[i] = ready->v.has_macaddr[i];
+		if (has[i] && !is_valid_ether_addr(ready->v.macaddr[i])) {
+			WARN_FW("sysconfig mac_addr%d %pM is not a valid unicast address, ignoring it",
+				i, ready->v.macaddr[i]);
+			has[i] = false;
+		}
+	}
 
-	if (ready->v.has_macaddr[0] && ready->v.has_macaddr[1]) {
+	if (has[0] && has[1]) {
 		for (i = 0; i < NR_NRC_VIF; i++) {
 			memcpy(&hdev->mac_addr[i].addr[0],
 			       &ready->v.macaddr[i][0], ETH_ALEN);
 		}
-	} else if (ready->v.has_macaddr[0] && !ready->v.has_macaddr[1]) {
+	} else if (has[0] && !has[1]) {
 		memcpy(&hdev->mac_addr[0].addr[0], &ready->v.macaddr[0][0],
 		       ETH_ALEN);
 		if (!(hdev->mac_addr[0].addr[0] & 0x2)) {
@@ -944,7 +1067,7 @@ static void fw_set_macaddr(struct nrc_hif_device *hdev, struct wim_ready *ready)
 		} else {
 			hdev->has_macaddr[1] = false;
 		}
-	} else if (!ready->v.has_macaddr[0] && ready->v.has_macaddr[1]) {
+	} else if (!has[0] && has[1]) {
 		memcpy(&hdev->mac_addr[1].addr[0], &ready->v.macaddr[1][0],
 		       ETH_ALEN);
 		if (!(hdev->mac_addr[1].addr[0] & 0x2)) {
@@ -960,7 +1083,7 @@ static void fw_set_macaddr(struct nrc_hif_device *hdev, struct wim_ready *ready)
 	}
 }
 
-static void fw_on_ready(struct sk_buff *skb)
+static int fw_on_ready(struct sk_buff *skb)
 {
 	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
 	struct wim_ready *ready;
@@ -968,6 +1091,25 @@ static void fw_on_ready(struct sk_buff *skb)
 	int i;
 
 	ready = (struct wim_ready *)(wim + 1);
+
+	/* The READY body must be present before any ready->v field is read */
+	if (skb->len < sizeof(*wim) + sizeof(*ready)) {
+		NRC_HAL_DROP_INC(fw_ready_bad);
+		ERR_FW("FW ready too short (%u), rejected", skb->len);
+		NRC_SKB_TRACK_WIM_FREE(hdev, skb, wim->cmd, wim->event, true,
+				       false);
+		return -EINVAL;
+	}
+
+	/* Reject an rx_head_size shorter than the HIF and frame headers */
+	if (ready->v.rx_head_size < sizeof(struct hif) + sizeof(struct frame_hdr)) {
+		NRC_HAL_DROP_INC(fw_ready_bad);
+		ERR_FW("FW ready rx_head_size %u too small, rejected",
+		       ready->v.rx_head_size);
+		NRC_SKB_TRACK_WIM_FREE(hdev, skb, wim->cmd, wim->event, true,
+				       false);
+		return -EINVAL;
+	}
 
 	/* Store FW info */
 	hdev->fw.info.ready = NRC_FW_ACTIVE;
@@ -989,12 +1131,12 @@ static void fw_on_ready(struct sk_buff *skb)
 
 	/* Store capabilities */
 	hdev->cap.cap_mask = ready->v.cap.cap;
-	hdev->cap.listen_interval = ready->v.cap.listen_interval;
 	hdev->cap.bss_max_idle = ready->v.cap.bss_max_idle;
-	hdev->cap.max_vif = ready->v.cap.max_vif;
+	/* vif_caps[] on both sides holds NR_NRC_VIF entries; clamp fw value */
+	hdev->cap.max_vif = min_t(u16, ready->v.cap.max_vif, NR_NRC_VIF);
 
 	/* Log FW ready with key info */
-	DBG_FW("ready: ver=0x%08X, hw_ver=%d, cap=0x%x", ready->v.version,
+	DBG_FW("ready: ver=0x%08X, hw_ver=%d, cap=0x%llx", ready->v.version,
 	       ready->v.hw_version, ready->v.cap.cap);
 
 	/* Setup MAC addresses */
@@ -1025,10 +1167,6 @@ static void fw_on_ready(struct sk_buff *skb)
 	}
 
 	/* Override with insmod parameters */
-	if (hdev->params->listen_interval) {
-		hdev->cap.listen_interval = hdev->params->listen_interval;
-	}
-
 	if (nrc_mac_is_s1g(hdev)) {
 		/* bss_max_idle: in unit of 1000 TUs (1024ms = 1.024 seconds) */
 		if (hdev->params->bss_max_idle >
@@ -1049,6 +1187,7 @@ static void fw_on_ready(struct sk_buff *skb)
 
 	/* Track WIM ready response SKB free with parsed cmd/event */
 	NRC_SKB_TRACK_WIM_FREE(hdev, skb, wim->cmd, wim->event, true, false);
+	return 0;
 }
 
 int nrc_fw_start(struct nrc_hif_device *hdev)
@@ -1067,8 +1206,6 @@ int nrc_fw_start(struct nrc_hif_device *hdev)
 	memset(p, 0, sizeof(*p));
 	p->boot_mode = !!hdev->params->fw_name;
 	p->cqm_off = hdev->params->disable_cqm;
-	p->bitmap_encoding = hdev->params->bitmap_encoding;
-	p->reverse_scrambler = hdev->params->reverse_scrambler;
 	p->kern_ver =
 		(LINUX_VERSION_CODE >> 8) &
 		0x0fff; // 12 bits for kernel version (4 for major, 8 for minor)
@@ -1108,17 +1245,22 @@ int nrc_fw_start(struct nrc_hif_device *hdev)
 		(hdev->params->set_auth_control[4] == 10 ? 1 << 7 : 0);
 	p->auth_control_ti_max = hdev->params->set_auth_control[3];
 
-	p->band_sel_gpio_num = hdev->params->band_selection_gpio_num;
-	p->band_sel_gpio_polarity = hdev->params->band_selection_gpio_polarity;
+	p->band_sel_gpio_num = NRC_BAND_SEL_GPIO_NUM;
+	p->band_sel_gpio_polarity = NRC_BAND_SEL_GPIO_POLARITY;
+	p->loc_1m_prim_ch = hdev->params->loc_1m_prim_ch;
+	p->bw_4m_2m_prim_loc = hdev->params->bw_4m_2m_prim_loc;
+	p->tx_power_control = hdev->params->tx_power_control;
 
-	ret = nrc_wim_request(skb_req, 0, (WIM_RESP_TIMEOUT * 70), false,
-			      &skb_resp);
+	ret = nrc_wim_send_sync(skb_req, (WIM_RESP_TIMEOUT * 70), false,
+				&skb_resp);
 	if (ret) {
 		ERR_FW("Failed to start firmware: %d", ret);
 		return ret;
 	}
 
-	fw_on_ready(skb_resp);
+	ret = fw_on_ready(skb_resp);
+	if (ret)
+		return ret;
 	NRC_FW_SET_STARTED(hdev);
 	return 0;
 }

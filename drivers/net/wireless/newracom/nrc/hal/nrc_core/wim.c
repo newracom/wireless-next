@@ -23,14 +23,10 @@
 #include "nrc-fw.h"
 #include "wim.h"
 #include "nrc-debug.h"
-#if defined(CONFIG_SUPPORT_BD)
 #include "nrc-bd.h"
-#endif
 #include "hif.h"
 #include "nrc-tx.h"
-#ifdef CONFIG_SUPPORT_RECOVERY
 #include "nrc-recovery.h"
-#endif
 
 static void nrc_wim_skb_bind_vif(struct sk_buff *skb, struct ieee80211_vif *vif)
 {
@@ -144,6 +140,17 @@ static int wim_enqueue_to_tx(struct nrc_hif_device *hdev, struct sk_buff *skb,
 		return -EINVAL;
 	}
 
+	/* The firmware takes a HIF payload up to NRC_HIF_MAX_FRAME_LEN and
+	 * rejects a longer one only after the host has spent slots on it;
+	 * hif->len would also wrap past 64 KB. No request the driver builds
+	 * comes near it, so this only stops one sized from outside. */
+	if (len > NRC_HIF_MAX_FRAME_LEN) {
+		ERR_HIF("WIM cmd %d(%s) too long for HIF TX (%d > %d bytes)",
+			cmd, nrc_wim_cmd_str(cmd), len, NRC_HIF_MAX_FRAME_LEN);
+		NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_WIM, false, false);
+		return -EMSGSIZE;
+	}
+
 	/* Prepend HIF header */
 	hif = (struct hif *)skb_push(skb, sizeof(struct hif));
 	memset(hif, 0, sizeof(*hif));
@@ -178,13 +185,6 @@ static int wim_enqueue_to_tx(struct nrc_hif_device *hdev, struct sk_buff *skb,
 		}
 	}
 
-#if defined(CONFIG_NRC_HIF_PRINT_TX_DATA)
-	nrc_dump_wim(skb);
-	print_hex_dump(KERN_DEBUG,
-		       use_mcp_path ? "mcp wim: " : "wim: ", DUMP_PREFIX_NONE,
-		       16, 1, skb->data, skb->len, false);
-#endif
-
 	/* Check driver state - prevent WIM commands during shutdown/reboot/stopping */
 	if (NRC_HIF_DRV_STATE(hdev) == NRC_DRV_REBOOT ||
 	    NRC_HIF_DRV_STATE(hdev) == NRC_DRV_STOP) {
@@ -197,30 +197,31 @@ static int wim_enqueue_to_tx(struct nrc_hif_device *hdev, struct sk_buff *skb,
 		return -EBUSY;
 	}
 
-	if (!hdev->params->loopback) {
-		/* Enqueue SKB to appropriate queue based on path */
-		if (use_mcp_path)
-			ret = hif_enqueue_mcp_skb(hdev, skb);
-		else
-			ret = hif_enqueue_skb(hdev, skb);
-
-		/* On enqueue failure, free SKB */
-		if (ret < 0) {
-			ERR_HIF("%s WIM enqueue failed: cmd=%d(%s), ret=%d, workqueue=%p",
-				use_mcp_path ? "MCP" : "WLAN", cmd,
-				nrc_wim_cmd_str(cmd), ret,
-				use_mcp_path ? hdev->mcp_workqueue :
-					       hdev->workqueue);
-			nrc_dump_wim(skb);
-			/* SKB has HIF header, use nrc_hif_free_skb() */
-			nrc_hif_free_skb(hdev, skb);
-		}
-		/* On success, SKB ownership transferred to queue */
-	} else {
-		/* Loopback mode: Free SKB immediately */
+	/* No FW on the chip (see nrc_fw.loaded): nothing can answer */
+	if (!READ_ONCE(hdev->fw.loaded)) {
+		ERR_HIF("%s: no FW loaded, ignore WIM cmd %d(%s)",
+			use_mcp_path ? "MCP" : "WLAN", cmd, nrc_wim_cmd_str(cmd));
 		nrc_hif_free_skb(hdev, skb);
-		ret = 0;
+		return -ENODEV;
 	}
+
+	/* Enqueue SKB to appropriate queue based on path */
+	if (use_mcp_path)
+		ret = nrc_hif_enqueue_mcp_skb(hdev, skb);
+	else
+		ret = nrc_hif_enqueue_skb(hdev, skb);
+
+	/* On enqueue failure, free SKB */
+	if (ret < 0) {
+		ERR_HIF("%s WIM enqueue failed: cmd=%d(%s), ret=%d, workqueue=%p",
+			use_mcp_path ? "MCP" : "WLAN", cmd,
+			nrc_wim_cmd_str(cmd), ret,
+			use_mcp_path ? hdev->mcp_workqueue : hdev->workqueue);
+		nrc_dump_wim(skb);
+		/* SKB has HIF header, use nrc_hif_free_skb() */
+		nrc_hif_free_skb(hdev, skb);
+	}
+	/* On success, SKB ownership transferred to queue */
 
 	return ret;
 }
@@ -282,7 +283,7 @@ enum wim_cipher_type nrc_to_wim_cipher_type(u32 cipher)
 /* HIF reset functions - used by SPI callback for error recovery */
 bool nrc_wim_reset_hif_tx(struct nrc_hif_device *hdev)
 {
-	struct sk_buff *skb, *resp_skb = NULL;
+	struct sk_buff *resp_skb = NULL;
 	struct wim *wim;
 	int ret;
 
@@ -291,41 +292,8 @@ bool nrc_wim_reset_hif_tx(struct nrc_hif_device *hdev)
 		return false;
 	}
 
-	skb = nrc_wim_alloc_skb(WIM_CMD_RESET_HIF_TX, 0);
-	if (!skb) {
-		ERR_HIF("Failed to allocate WIM SKB for RESET_HIF_TX");
-		return false;
-	}
-
-	ret = nrc_wim_request(skb, 0, WIM_RESP_TIMEOUT, false, &resp_skb);
-
-	if (resp_skb) {
-		wim = (struct wim *)resp_skb->data;
-		NRC_SKB_TRACK_WIM_FREE(hdev, resp_skb, wim->cmd, wim->event,
-				       true, false);
-	}
-
-	return (ret == 0);
-}
-
-bool nrc_wim_reset_hif_rx(struct nrc_hif_device *hdev)
-{
-	struct sk_buff *skb, *resp_skb = NULL;
-	struct wim *wim;
-	int ret;
-
-	if (!hdev) {
-		ERR_HIF("Invalid HIF device");
-		return false;
-	}
-
-	skb = nrc_wim_alloc_skb(WIM_CMD_RESET_HIF_RX, 0);
-	if (!skb) {
-		ERR_HIF("Failed to allocate WIM SKB for RESET_HIF_RX");
-		return false;
-	}
-
-	ret = nrc_wim_request(skb, 0, WIM_RESP_TIMEOUT, false, &resp_skb);
+	ret = nrc_wim_send_cmd_sync(WIM_CMD_RESET_HIF_TX, WIM_RESP_TIMEOUT,
+				    &resp_skb);
 
 	if (resp_skb) {
 		wim = (struct wim *)resp_skb->data;
@@ -340,45 +308,42 @@ bool nrc_wim_reset_hif_rx(struct nrc_hif_device *hdev)
  * nrc_wim_cleanup_pending_responses - Clean up all pending WIM responses
  * @hdev: HIF device
  *
- * Cleans up all pending WIM response SKBs that may be left over after
- * firmware reset (WDT or power state transitions). This prevents memory
- * leaks by freeing any orphaned response SKBs and completing any pending
- * waiters so they can properly timeout.
+ * Frees response SKBs left over after a firmware reset and releases waiting
+ * requests without a response.
  *
- * Called during:
- * - FW ready from WDT reset
- * - FW ready from power state transitions
+ * Called when the FW is reset or lost (WDT expired, FW lost, FW ready) and
+ * from nrc_wim_response_deinit().
  */
 void nrc_wim_cleanup_pending_responses(struct nrc_hif_device *hdev)
 {
+	struct wim_response *r;
+	struct sk_buff *orphan;
 	int i;
 
-	if (!hdev || !hdev->wim_resp) {
+	if (!hdev || !hdev->wim_resp)
 		return;
-	}
 
 	for (i = 0; i < WIM_CMD_MAX; i++) {
-		NRC_WIM_RESP_LOCK(hdev, i);
-		if (hdev->wim_resp[i].skb) {
-			struct sk_buff *orphan_skb = hdev->wim_resp[i].skb;
-			hdev->wim_resp[i].skb = NULL;
+		r = &hdev->wim_resp[i];
+		spin_lock(&r->lock);
+		orphan = r->skb;
+		r->skb = NULL;
+		/* Release the waiter without a response */
+		if (r->waiting) {
+			r->waiting = false;
+			complete(&r->work);
+		}
+		spin_unlock(&r->lock);
+		if (orphan) {
 			DBG_WIM("Cleaning up pending WIM response for cmd %d(%s)",
 				i, nrc_wim_cmd_str(i));
-			/* Track free of WIM response SKB */
-			NRC_SKB_TRACK_WIM_FREE(hdev, orphan_skb, i, 0, true,
-					       false);
+			NRC_SKB_TRACK_WIM_FREE(hdev, orphan, i, 0, true, false);
 		}
-		/* Complete any waiters so they can timeout properly */
-		if (!completion_done(&hdev->wim_resp[i].work)) {
-			complete(&hdev->wim_resp[i].work);
-		}
-		NRC_WIM_RESP_UNLOCK(hdev, i);
 	}
 }
 
 void nrc_wim_handle_fw_ready(struct nrc_hif_device *hdev)
 {
-#if defined(CONFIG_SUPPORT_BD)
 	struct regulatory_request request;
 	struct nrc_hal_event_data hal_event = {
 		.frontend_type = NRC_FRONTEND_WLAN,
@@ -386,16 +351,13 @@ void nrc_wim_handle_fw_ready(struct nrc_hif_device *hdev)
 		.data = &request,
 		.data_len = sizeof(request),
 	};
-#endif
 
 	/* Clean up all pending WIM responses from before FW reset */
 	nrc_wim_cleanup_pending_responses(hdev);
 
 	nrc_hif_ops_rx_thread_resume();
 
-#if defined(CONFIG_SUPPORT_BD)
 	nrc_hal_trigger_event(&hal_event);
-#endif
 }
 
 #define MAC_ADDR_LEN 6
@@ -435,9 +397,9 @@ int nrc_wim_response_init(struct nrc_hif_device *hdev)
 	}
 
 	for (i = 0; i < WIM_CMD_MAX; i++) {
+		mutex_init(&hdev->wim_resp[i].waiter);
+		spin_lock_init(&hdev->wim_resp[i].lock);
 		init_completion(&hdev->wim_resp[i].work);
-		mutex_init(&hdev->wim_resp[i].lock);
-		hdev->wim_resp[i].skb = NULL;
 	}
 
 	return 0;
@@ -445,26 +407,14 @@ int nrc_wim_response_init(struct nrc_hif_device *hdev)
 
 int nrc_wim_response_deinit(struct nrc_hif_device *hdev)
 {
-	int i;
-
 	if (!hdev) {
 		ERR_WIM("Invalid HIF device or ops");
 		return -EINVAL;
 	}
 
 	if (hdev->wim_resp) {
-		/* Complete any pending completions to unblock waiters */
-		for (i = 0; i < WIM_CMD_MAX; i++) {
-			if (!completion_done(&hdev->wim_resp[i].work)) {
-				complete(&hdev->wim_resp[i].work);
-			}
-			if (hdev->wim_resp[i].skb) {
-				/* Track free of cloned WIM response SKB during cleanup */
-				NRC_SKB_TRACK_FREE(hdev, hdev->wim_resp[i].skb,
-						   HIF_TYPE_WIM, true, false);
-				hdev->wim_resp[i].skb = NULL;
-			}
-		}
+		/* Unblock waiters and free stored responses */
+		nrc_wim_cleanup_pending_responses(hdev);
 		kfree(hdev->wim_resp);
 		hdev->wim_resp = NULL;
 	}
@@ -475,7 +425,9 @@ int nrc_wim_response_deinit(struct nrc_hif_device *hdev)
 int nrc_wim_response_handler(struct sk_buff *skb)
 {
 	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
+	struct wim_response *r;
 	struct wim *wim;
+	bool stored;
 
 	if (!hdev || !skb) {
 		ERR_WIM("Invalid parameters for WIM response handler");
@@ -493,65 +445,72 @@ int nrc_wim_response_handler(struct sk_buff *skb)
 		return -EINVAL;
 	}
 
-	NRC_WIM_RESP_LOCK(hdev, wim->cmd);
+	r = &hdev->wim_resp[wim->cmd];
+	spin_lock(&r->lock);
+	/* The first response goes to the waiting request, which takes it */
+	stored = r->waiting;
+	if (stored) {
+		r->waiting = false;
+		r->skb = skb;
+		complete(&r->work);
+	}
+	spin_unlock(&r->lock);
 
-	/* Check if completion is still pending */
-	if (completion_done(&hdev->wim_resp[wim->cmd].work)) {
-		/* No completion waiters - this happens when:
-		 * 1. Request sent with nrc_xmit_wim_request() (fire-and-forget)
-		 * 2. Timeout occurred and waiter already gave up
-		 * 3. Duplicate response received
-		 *
-		 * SKB will be freed by caller (nrc_hal_process_wim_callback).
+	if (!stored) {
+		/* No request waits: sent with nrc_wim_send(), timed out, or a
+		 * duplicate response. The caller frees the SKB.
 		 */
 		DBG_WIM("[RX] No completion waiter for wim[%d] (%s), SKB will be freed by caller",
 			wim->cmd, nrc_wim_cmd_str(wim->cmd));
-		NRC_WIM_RESP_UNLOCK(hdev, wim->cmd);
-		return 0; /* Not stored, caller will free */
+		return 0;
 	}
-
-	/* Free any existing response SKB before storing new one */
-	if (hdev->wim_resp[wim->cmd].skb) {
-		ERR_WIM("Overwriting existing WIM response SKB for cmd[%d](%s)",
-			wim->cmd, nrc_wim_cmd_str(wim->cmd));
-		/* Track free of previously stored WIM response SKB */
-		NRC_SKB_TRACK_WIM_FREE(hdev, hdev->wim_resp[wim->cmd].skb,
-				       wim->cmd, wim->event, true, false);
-	}
-
-	/* Store original SKB directly - no clone needed */
-	hdev->wim_resp[wim->cmd].skb = skb;
-	NRC_WIM_RESP_UNLOCK(hdev, wim->cmd);
-	complete(&hdev->wim_resp[wim->cmd].work);
 	return 1; /* SKB stored, caller should NOT free */
 }
 
-int nrc_wim_update_tx_credit(struct nrc_hif_device *hdev, struct wim *wim)
+int nrc_wim_update_tx_credit(struct nrc_hif_device *hdev, struct wim *wim,
+			     unsigned int len)
 {
 	struct wim_credit_report *r = (void *)(wim + 1);
 	int ac;
 	bool changed = false;
 	bool credit_increased = false;
 	static int prev_credit[IEEE80211_NUM_ACS * 3] = {0};
+	int credit[IEEE80211_NUM_ACS * 3];
 	/* Trigger TX queue kick event to WLAN layer */
 	struct nrc_hal_event_data event = {
 		.type = NRC_HAL_EVT_KICK_TXQ,
 	};
 
+	/* The report body is read in full below; a short event is dropped */
+	if (len < sizeof(struct wim) + sizeof(struct wim_credit_report)) {
+		NRC_HAL_DROP_INC(credit_short);
+		pr_err_ratelimited("nrc: drop short credit report (len=%u)\n",
+				   len);
+		return -EINVAL;
+	}
+
+	/*
+	 * Bound each value by the queue's limit; a queue that
+	 * nrc_init_credit_queue gave no limit gets no credit from firmware.
+	 */
+	for (ac = 0; ac < (IEEE80211_NUM_ACS * 3); ac++)
+		credit[ac] = min_t(int, r->v.ac[ac],
+				   hdev->credit.credit_max[ac]);
+
 	/* Check if any credit value has changed or increased */
 	for (ac = 0; ac < (IEEE80211_NUM_ACS * 3); ac++) {
-		if (prev_credit[ac] != r->v.ac[ac]) {
+		if (prev_credit[ac] != credit[ac]) {
 			changed = true;
 			/* Credit increased means FW processed TX, so host can send more */
-			if (r->v.ac[ac] > prev_credit[ac])
+			if (credit[ac] > prev_credit[ac])
 				credit_increased = true;
 		}
 	}
 
 	/* Update credits */
 	for (ac = 0; ac < (IEEE80211_NUM_ACS * 3); ac++) {
-		atomic_set(&hdev->credit.tx_credit[ac], r->v.ac[ac]);
-		prev_credit[ac] = r->v.ac[ac];
+		atomic_set(&hdev->credit.tx_credit[ac], credit[ac]);
+		prev_credit[ac] = credit[ac];
 	}
 
 	/* Log only when credit values actually change */
@@ -628,270 +587,231 @@ int nrc_wim_set_ps(struct nrc_hif_device *hdev, enum NRC_PS_MODE mode,
 		}
 	}
 
-	return nrc_wim_request(skb, 0, 0, false, NULL);
+	return nrc_wim_send(skb, GFP_KERNEL);
 }
 
-/*
- * nrc_wim_request: - Transmit WIM REQUEST message and optionally wait
- * until WIM RESPONSE message received or timeout reached.
- * @skb: Socket buffer containing WIM data (can be NULL for simple requests)
- * @cmd: WIM command code (used when skb is NULL)
- * @timeout: Timeout in milliseconds (ignored if skb_resp is NULL)
- * @use_mcp_path: true to use MCP TX path, false to use WLAN TX path
- * @skb_resp: Pointer to store response SKB (NULL = no response expected)
- *
- * Return: 0 on success, negative error code on failure
- *         -EINVAL: Invalid HIF device
- *         -ENOMEM: Failed to allocate SKB or clone
- *         -EBUSY: WIM response slot busy
- *         -EIO: TX thread enqueue failed
- *         -ETIMEDOUT: Request timed out
- *
- * MEMORY OWNERSHIP (Clone-based model):
- * 1. Request SKB: ALWAYS freed by this function before returning
- *    - Caller allocates with nrc_wim_alloc_skb()
- *    - This function clones SKB for TX thread
- *    - Original SKB is freed on ALL exit paths (success/error)
- *    - Caller should NOT free the request SKB
- *
- * 2. Cloned SKB: Owned by TX thread
- *    - Created internally with skb_clone()
- *    - Enqueued to TX thread
- *    - TX thread frees after transmission
- *
- * 3. Response SKB: Caller must free if received
- *    - Returned via skb_resp parameter
- *    - Caller must free using NRC_SKB_TRACK_WIM_FREE()
- *
- * Example usage:
- *   struct sk_buff *req, *resp;
- *   req = nrc_wim_alloc_skb(WIM_CMD_GET, tlv_len(0));
- *   nrc_wim_skb_add_tlv(req, WIM_TLV_CHANNEL, ..., false);
- *
- *   ret = nrc_wim_request(req, 0, timeout, false, &resp);
- *   // req is automatically freed by nrc_wim_request - DON'T FREE IT
- *
- *   if (!ret) {
- *       struct wim *wim = (struct wim *)resp->data;
- *       // ... process response ...
- *       NRC_SKB_TRACK_WIM_FREE(hdev, resp, wim->cmd, wim->event, true, false);
- *   }
- */
-int nrc_wim_request(struct sk_buff *skb, u16 cmd, int timeout,
-		    bool use_mcp_path, struct sk_buff **skb_resp)
+/* 0, or -EINVAL when a request of @cmd cannot be sent */
+static int wim_req_check(struct nrc_hif_device *hdev, u16 cmd)
 {
-	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
-	struct sk_buff *resp;
-	struct sk_buff *skb_tx = NULL;
-	struct wim *wim;
-	bool skb_allocated = false;
-	bool no_resp = (skb_resp == NULL);
-	int ret;
-
 	if (!hdev) {
 		ERR_HIF("Invalid HIF device");
 		return -EINVAL;
 	}
-
-	if (skb_resp)
-		*skb_resp = NULL;
-
-	/* If skb is NULL, allocate a simple WIM request */
-	if (!skb) {
-		skb = nrc_wim_alloc_skb(cmd, 0);
-		if (!skb) {
-			ERR_HIF("Failed to allocate WIM SKB for cmd %d(%s)",
-				cmd, nrc_wim_cmd_str(cmd));
-			return -ENOMEM;
-		}
-		skb_allocated = true;
-	} else {
-		/* Use cmd from SKB if provided */
-		wim = (struct wim *)skb->data;
-		cmd = wim->cmd;
-	}
-
-	/* Bounds cmd before it is used to index the command name table below */
 	if (cmd >= WIM_CMD_MAX) {
 		ERR_WIM("invalid WIM command %d", cmd);
-		ret = -EINVAL;
-		goto free_skb;
+		return -EINVAL;
 	}
-
-	DBG_WIM("%d(%s) request timeout %d ms %s", cmd, nrc_wim_cmd_str(cmd),
-		timeout, use_mcp_path ? "MCP" : "WLAN");
-
 	if (!hdev->wim_resp) {
 		ERR_WIM("wim response is null");
-		ret = -EINVAL;
-		goto free_skb;
+		return -EINVAL;
 	}
+	return 0;
+}
 
-	/*
-	 * For fire-and-forget requests (no_resp=true), skip wim_resp access
-	 * during cleanup to prevent use-after-free when wim_resp is being freed.
-	 */
-	if (no_resp) {
-		/* Send without waiting for response - skip wim_resp slot management */
-		DBG_WIM("Fire-and-forget request for cmd %d(%s), skipping wim_resp access",
-			cmd, nrc_wim_cmd_str(cmd));
-	} else if (in_atomic()) {
-		/* We cannot wait for response in atomic context */
-		ERR_WIM("Cannot wait for response in atomic context for cmd %d(%s)",
-			cmd, nrc_wim_cmd_str(cmd));
-		ret = -EWOULDBLOCK;
-		goto free_skb;
-	} else {
-		NRC_WIM_RESP_LOCK(hdev, cmd);
+/*
+ * Queue a clone of the request to the TX thread, which frees the clone after
+ * sending it. The caller keeps and frees @skb.
+ */
+static int wim_xmit(struct nrc_hif_device *hdev, struct sk_buff *skb, u16 cmd,
+		    bool use_mcp_path, gfp_t gfp)
+{
+	struct sk_buff *skb_tx = skb_clone(skb, gfp);
 
-		if (hdev->wim_resp[cmd].skb != NULL) {
-			ERR_WIM("WIM response SKB slot busy for cmd %d(%s), cleaning up previous response",
-				cmd, nrc_wim_cmd_str(cmd));
-			if (completion_done(&hdev->wim_resp[cmd].work)) {
-				/* Safely clear the SKB pointer to prevent double-free */
-				struct sk_buff *old_skb =
-					hdev->wim_resp[cmd].skb;
-				hdev->wim_resp[cmd].skb = NULL;
-				NRC_SKB_TRACK_WIM_FREE(hdev, old_skb, cmd, 0,
-						       true, false);
-			} else {
-				NRC_WIM_RESP_UNLOCK(hdev, cmd);
-				ret = -EBUSY;
-				goto free_skb;
-			}
-		}
-	}
-
-	/*
-	 * Clone SKB for TX thread
-	 * - Original SKB: owned by caller, freed by this function
-	 * - Cloned SKB: owned by TX thread, freed after transmission
-	 * This ensures clear ownership and prevents use-after-free
-	 */
-	skb_tx = skb_clone(skb, in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
 	if (!skb_tx) {
 		ERR_WIM("Failed to clone SKB for cmd %d(%s)", cmd,
 			nrc_wim_cmd_str(cmd));
-		if (!no_resp)
-			NRC_WIM_RESP_UNLOCK(hdev, cmd);
-		ret = -ENOMEM;
-		goto free_skb;
+		return -ENOMEM;
 	}
-
-	/* Track cloned SKB allocation - will be freed by TX thread */
 	NRC_SKB_TRACK_ALLOC(hdev, skb_tx, HIF_TYPE_WIM, false, false);
 
-	if (!!wim_enqueue_to_tx(hdev, skb_tx, use_mcp_path)) {
-		/* Enqueue failed - wim_enqueue_to_tx has already freed skb_tx on all failure paths */
-		if (!no_resp) {
-			NRC_WIM_RESP_UNLOCK(hdev, cmd);
-		}
-		/* Ensure we don't try to free it again at free_skb_tx */
-		skb_tx = NULL;
-		ret = -EIO;
-		goto free_skb;
+	/* wim_enqueue_to_tx() frees skb_tx on failure */
+	return wim_enqueue_to_tx(hdev, skb_tx, use_mcp_path) ? -EIO : 0;
+}
+
+/* End the wait on @r and take its response; NULL when none arrived */
+static struct sk_buff *wim_resp_take(struct wim_response *r)
+{
+	struct sk_buff *resp;
+
+	spin_lock(&r->lock);
+	resp = r->skb;
+	r->skb = NULL;
+	r->waiting = false;
+	spin_unlock(&r->lock);
+	return resp;
+}
+
+/**
+ * nrc_wim_send - Send a WIM request without waiting for a response
+ * @skb: request from nrc_wim_alloc_skb(); consumed on every path
+ * @gfp: allocation context of the caller (GFP_ATOMIC when it cannot sleep)
+ *
+ * Return: 0 when queued for TX, -EINVAL, -ENOMEM or -EIO otherwise.
+ */
+int nrc_wim_send(struct sk_buff *skb, gfp_t gfp)
+{
+	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
+	u16 cmd;
+	int ret;
+
+	if (!skb) {
+		ERR_WIM("NULL request SKB");
+		return -EINVAL;
+	}
+	cmd = ((struct wim *)skb->data)->cmd;
+
+	ret = wim_req_check(hdev, cmd);
+	if (!ret) {
+		DBG_WIM("send: cmd=%d(%s)", cmd, nrc_wim_cmd_str(cmd));
+		ret = wim_xmit(hdev, skb, cmd, false, gfp);
 	}
 
-	/* Enqueue success - TX thread now owns skb_tx, set to NULL */
-	skb_tx = NULL;
-
-	/* If no response expected, return immediately after sending */
-	if (no_resp) {
-		ret = 0;
-		goto free_skb;
-	}
-
-	reinit_completion(&hdev->wim_resp[cmd].work);
-	NRC_WIM_RESP_UNLOCK(hdev, cmd);
-
-	if (wait_for_completion_timeout(&hdev->wim_resp[cmd].work, timeout) ==
-	    0) {
-		ERR_WIM("Timeout cmd %d(%s)", cmd, nrc_wim_cmd_str(cmd));
-		nrc_hif_dump_slot_credit("WIM_TIMEOUT");
-
-		/* Clean up any response that arrived after timeout */
-		NRC_WIM_RESP_LOCK(hdev, cmd);
-		if (hdev->wim_resp[cmd].skb) {
-			struct sk_buff *orphan_skb = hdev->wim_resp[cmd].skb;
-			hdev->wim_resp[cmd].skb = NULL;
-			ERR_WIM("Cleaning up orphaned response SKB for cmd %d(%s)",
-				cmd, nrc_wim_cmd_str(cmd));
-			/* Track free of WIM response SKB */
-			NRC_SKB_TRACK_WIM_FREE(hdev, orphan_skb, cmd, 0, true,
-					       false);
-		}
-		NRC_WIM_RESP_UNLOCK(hdev, cmd);
-
-		ret = -ETIMEDOUT;
-#ifdef CONFIG_SUPPORT_RECOVERY
-		nrc_recovery_inc(hdev, NRC_RECOVERY_WIM_ERR);
-#endif
-		goto free_skb;
-	}
-
-	NRC_WIM_RESP_LOCK(hdev, cmd);
-
-	/* Safely extract and clear the SKB pointer to prevent races */
-	resp = hdev->wim_resp[cmd].skb;
-	hdev->wim_resp[cmd].skb = NULL;
-
-	if (!resp) {
-		ERR_WIM("WIM response SKB is NULL for cmd %d(%s)", cmd,
-			nrc_wim_cmd_str(cmd));
-		NRC_WIM_RESP_UNLOCK(hdev, cmd);
-		ret = -EINVAL;
-		goto free_skb;
-	}
-
-	/* Validate SKB data pointer before dereferencing */
-	if (!resp->data || resp->len < sizeof(struct wim)) {
-		ERR_WIM("Request: Invalid SKB data for cmd %d(%s)", cmd,
-			nrc_wim_cmd_str(cmd));
-		/* Track free of cloned WIM response SKB with known cmd */
-		NRC_SKB_TRACK_WIM_FREE(hdev, resp, cmd, 0, true, false);
-		NRC_WIM_RESP_UNLOCK(hdev, cmd);
-		ret = -EINVAL;
-		goto free_skb;
-	}
-
-	wim = (struct wim *)resp->data;
-
-	/* Verify WIM structure integrity */
-	if ((unsigned long)wim < PAGE_SIZE || !virt_addr_valid(wim)) {
-		ERR_WIM("Invalid wim pointer %p for cmd=0x%x", wim, cmd);
-		/* Track free of cloned WIM response SKB with known cmd */
-		NRC_SKB_TRACK_WIM_FREE(hdev, resp, cmd, 0, true, false);
-		NRC_WIM_RESP_UNLOCK(hdev, cmd);
-		ret = -EINVAL;
-		goto free_skb;
-	}
-
-	if (wim->cmd != cmd) {
-		ERR_WIM("Cmd mismatch - expected 0x%x, got 0x%x, skb=%p, data=%p",
-			cmd, wim->cmd, resp, resp->data);
-		print_hex_dump(KERN_DEBUG, "wim_resp: ", DUMP_PREFIX_OFFSET, 16,
-			       1, resp->data, min(16, (int)resp->len), true);
-		/* Track free of cloned WIM response SKB with parsed WIM data */
-		NRC_SKB_TRACK_WIM_FREE(hdev, resp, wim->cmd, wim->event, true,
-				       false);
-		NRC_WIM_RESP_UNLOCK(hdev, cmd);
-		ret = -EINVAL;
-		goto free_skb;
-	}
-
-	NRC_WIM_RESP_UNLOCK(hdev, cmd);
-
-	/* Free original SKB - caller gets ownership of response SKB */
-	NRC_SKB_TRACK_WIM_FREE(hdev, skb, cmd, 0, false, false);
-
-	*skb_resp = resp;
-#ifdef CONFIG_SUPPORT_RECOVERY
-	nrc_recovery_zero(hdev, NRC_RECOVERY_WIM_ERR);
-#endif
-	return 0;
-
-free_skb:
-	/* Free original SKB on all exit paths */
 	NRC_SKB_TRACK_WIM_FREE(hdev, skb, cmd, 0, false, false);
 	return ret;
+}
+
+/**
+ * nrc_wim_send_sync - Send a WIM request and wait for its response
+ * @skb: request from nrc_wim_alloc_skb(); consumed on every path
+ * @timeout: response timeout in jiffies
+ * @use_mcp_path: true to use the MCP TX path, false for the WLAN TX path
+ * @skb_resp: the response on success; the caller frees it with
+ *            NRC_SKB_TRACK_WIM_FREE()
+ *
+ * Sleeps until the response arrives or @timeout. The response carries no
+ * request id, so requests of one command are serialized from send to response.
+ * That keeps concurrent requests of one command apart, but not a request from
+ * a late reply: a reply that arrives after its request timed out is taken by
+ * the next request of the same command, whose own reply is then dropped.
+ *
+ * Return: 0 on success, -EINVAL (bad request, no or bad response), -ENOMEM,
+ *         -EIO (TX enqueue failed) or -ETIMEDOUT.
+ */
+int nrc_wim_send_sync(struct sk_buff *skb, int timeout, bool use_mcp_path,
+		      struct sk_buff **skb_resp)
+{
+	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
+	struct sk_buff *resp = NULL;
+	struct wim_response *r;
+	unsigned long left = 0;
+	u16 cmd;
+	int ret;
+
+	might_sleep();
+
+	if (!skb || !skb_resp) {
+		ERR_WIM("NULL request SKB or response pointer");
+		if (skb)
+			NRC_SKB_TRACK_WIM_FREE(hdev, skb, 0, 0, false, false);
+		return -EINVAL;
+	}
+	*skb_resp = NULL;
+	cmd = ((struct wim *)skb->data)->cmd;
+
+	ret = wim_req_check(hdev, cmd);
+	if (ret)
+		goto out;
+
+	DBG_WIM("request: cmd=%d(%s) timeout_ms=%u path=%s", cmd,
+		nrc_wim_cmd_str(cmd), jiffies_to_msecs(timeout),
+		use_mcp_path ? "MCP" : "WLAN");
+
+	r = &hdev->wim_resp[cmd];
+	mutex_lock(&r->waiter);
+	spin_lock(&r->lock);
+	reinit_completion(&r->work);
+	r->waiting = true;
+	spin_unlock(&r->lock);
+
+	ret = wim_xmit(hdev, skb, cmd, use_mcp_path, GFP_KERNEL);
+	if (!ret) {
+		/* nrc_ps_dynamic_work() does not request sleep while this is non-zero */
+		atomic_inc(&hdev->wim_waiting);
+		left = wait_for_completion_timeout(&r->work, timeout);
+		atomic_dec(&hdev->wim_waiting);
+	}
+	resp = wim_resp_take(r);
+	mutex_unlock(&r->waiter);
+	if (ret)
+		goto out;
+
+	if (!resp) {
+		ret = -EINVAL;
+		if (!left) {
+			ERR_WIM("Timeout cmd %d(%s)", cmd, nrc_wim_cmd_str(cmd));
+			nrc_hif_dump_slot_credit("WIM_TIMEOUT");
+			ret = -ETIMEDOUT;
+			/*
+			 * Communication error: let the backend check the chip,
+			 * so later requests fail at once if the FW is gone
+			 * (see nrc_fw.loaded).
+			 */
+			nrc_hif_ops_check_fw_lost();
+			if (READ_ONCE(hdev->fw.loaded))
+				nrc_recovery_inc(hdev, NRC_RECOVERY_WIM_ERR);
+		} else if (!READ_ONCE(hdev->fw.loaded)) {
+			/* Waiters are released without a response when the FW is lost */
+			ERR_WIM("No response for cmd %d(%s): no FW loaded", cmd,
+				nrc_wim_cmd_str(cmd));
+		} else {
+			ERR_WIM("WIM response SKB is NULL for cmd %d(%s)", cmd,
+				nrc_wim_cmd_str(cmd));
+		}
+		goto out;
+	}
+
+	if (resp->len < sizeof(struct wim)) {
+		ERR_WIM("Request: Invalid SKB data for cmd %d(%s)", cmd,
+			nrc_wim_cmd_str(cmd));
+		ret = -EINVAL;
+		goto out;
+	}
+
+	NRC_SKB_TRACK_WIM_FREE(hdev, skb, cmd, 0, false, false);
+	*skb_resp = resp;
+	nrc_recovery_zero(hdev, NRC_RECOVERY_WIM_ERR);
+	return 0;
+
+out:
+	if (resp)
+		NRC_SKB_TRACK_WIM_FREE(hdev, resp, cmd, 0, true, false);
+	NRC_SKB_TRACK_WIM_FREE(hdev, skb, cmd, 0, false, false);
+	return ret;
+}
+
+/**
+ * nrc_wim_send_cmd_sync - nrc_wim_send_sync() for a request without payload
+ * @cmd: WIM command
+ * @timeout: response timeout in jiffies
+ * @skb_resp: the response on success (see nrc_wim_send_sync())
+ *
+ * Return: same as nrc_wim_send_sync().
+ */
+int nrc_wim_send_cmd_sync(u16 cmd, int timeout, struct sk_buff **skb_resp)
+{
+	struct sk_buff *skb;
+
+	*skb_resp = NULL;
+	skb = nrc_wim_alloc_skb(cmd, 0);
+	if (!skb)
+		return -ENOMEM;
+
+	return nrc_wim_send_sync(skb, timeout, false, skb_resp);
+}
+
+/**
+ * nrc_wim_send_cmd - nrc_wim_send() for a request without payload
+ * @cmd: WIM command
+ * @gfp: allocation context of the caller
+ *
+ * Return: same as nrc_wim_send().
+ */
+int nrc_wim_send_cmd(u16 cmd, gfp_t gfp)
+{
+	struct sk_buff *skb = nrc_wim_alloc_skb(cmd, 0);
+
+	if (!skb)
+		return -ENOMEM;
+
+	return nrc_wim_send(skb, gfp);
 }

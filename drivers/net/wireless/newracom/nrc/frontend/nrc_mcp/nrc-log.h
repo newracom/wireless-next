@@ -17,7 +17,7 @@
 #define LOG_LEVEL_INFO (3)
 #define LOG_LEVEL_DBG (4)
 
-/**
+/*
  * Legacy log macros - mapped to new optimized debug macros
  *
  * These macros maintain backward compatibility while using the unified

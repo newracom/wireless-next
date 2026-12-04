@@ -10,6 +10,7 @@
 
 #include <linux/types.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <linux/timer.h>
 
@@ -29,6 +30,7 @@ enum nrc_recovery_err_type {
 };
 
 struct nrc_recovery_wdt {
+	spinlock_t lock;	/* enable, suspended and the mod_timer() calls */
 	bool enable;
 	bool suspended;
 	int period;
@@ -50,13 +52,11 @@ struct nrc_recovery {
 	unsigned long last_recovery_jiffies;
 };
 
-#ifdef CONFIG_SUPPORT_RECOVERY
-
-extern const char *const nrc_recovery_err_names[];
-
 /* Error counting */
 void nrc_recovery_init(struct nrc_hif_device *hdev);
 void nrc_recovery_reset(struct nrc_hif_device *hdev);
+void nrc_recovery_enable(struct nrc_hif_device *hdev);
+void nrc_recovery_disable(struct nrc_hif_device *hdev);
 void nrc_recovery_deinit(struct nrc_hif_device *hdev);
 void nrc_recovery_start(struct nrc_hif_device *hdev, const char *reason);
 void nrc_recovery_inc(struct nrc_hif_device *hdev,
@@ -67,29 +67,10 @@ void nrc_recovery_show(struct nrc_hif_device *hdev);
 
 /* FW Watchdog */
 void nrc_recovery_wdt_init(struct nrc_hif_device *hdev, int period_ms);
+void nrc_recovery_wdt_enable(struct nrc_hif_device *hdev);
+void nrc_recovery_wdt_disable(struct nrc_hif_device *hdev);
+void nrc_recovery_wdt_deinit(struct nrc_hif_device *hdev);
 void nrc_recovery_wdt_kick(struct nrc_hif_device *hdev);
-void nrc_recovery_wdt_clear(struct nrc_hif_device *hdev);
 void nrc_recovery_wdt_set_suspended(struct nrc_hif_device *hdev, bool suspend);
-
-#else /* !CONFIG_SUPPORT_RECOVERY */
-
-static inline void nrc_recovery_init(struct nrc_hif_device *h) { }
-static inline void nrc_recovery_reset(struct nrc_hif_device *h) { }
-static inline void nrc_recovery_deinit(struct nrc_hif_device *h) { }
-static inline void nrc_recovery_start(struct nrc_hif_device *h,
-				      const char *r) { }
-static inline void nrc_recovery_inc(struct nrc_hif_device *h,
-				    enum nrc_recovery_err_type t) { }
-static inline void nrc_recovery_zero(struct nrc_hif_device *h,
-				     enum nrc_recovery_err_type t) { }
-static inline void nrc_recovery_show(struct nrc_hif_device *h) { }
-static inline void nrc_recovery_wdt_init(struct nrc_hif_device *h,
-					 int p) { }
-static inline void nrc_recovery_wdt_kick(struct nrc_hif_device *h) { }
-static inline void nrc_recovery_wdt_clear(struct nrc_hif_device *h) { }
-static inline void nrc_recovery_wdt_set_suspended(struct nrc_hif_device *h,
-						  bool s) { }
-
-#endif /* CONFIG_SUPPORT_RECOVERY */
 
 #endif /* _NRC_RECOVERY_H_ */

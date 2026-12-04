@@ -12,9 +12,6 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 
-/* Assembly headers */
-#include <asm/uaccess.h>
-
 /* Common directory headers - Core */
 #include "nrc.h"
 #include "nrc-hif.h"
@@ -36,13 +33,11 @@
 #include "nrc-debug.h"
 #include "hif.h"
 #include "nrc-ps.h"
-#if defined(CONFIG_SUPPORT_BD)
 #include "nrc-bd.h"
-#endif
 #include "nrc-tx.h"
-#ifdef CONFIG_SUPPORT_RECOVERY
 #include "nrc-recovery.h"
-#endif
+
+static void nrc_hal_fw_cleanup(struct nrc_hif_device *hdev);
 
 /**
  * nrc_init_credit_queue - Initialize credit queue management in struct nrc
@@ -51,7 +46,7 @@
  * Initializes the credit queue fields (front, rear, credit_max) based on chip ID.
  * This function replaces the SPI module's spi_set_default_credit function.
  */
-void nrc_init_credit_queue(struct nrc_hif_device *hdev)
+static void nrc_init_credit_queue(struct nrc_hif_device *hdev)
 {
 	int i;
 	u16 chip_id;
@@ -178,6 +173,11 @@ int nrc_nw_start(void)
 	/* 1st Phase: Hardware Reset and Probe (Handshake)
 	 * Integrated from former hal_probe_hif_device logic.
 	 * This ensures hardware is alive and chip_id is updated before use. */
+	/* a chip left in deep sleep answers the probe only once woken */
+	ret = nrc_hal_claim_wake_line(hdev);
+	if (ret)
+		return ret;
+
 try_probe:
 	nrc_hif_ops_reset_device();
 	ret = nrc_hif_ops_probe();
@@ -197,8 +197,15 @@ try_probe:
 	/* Initialize/Refresh credit queue based on probed chip_id */
 	nrc_init_credit_queue(hdev);
 
+	/* Before the reload skip: a new frontend may bring another bd_name */
+	ret = nrc_check_bd(hdev);
+	if (ret) {
+		ERR_HIF("Failed to load Board Data: %d", ret);
+		return -EINVAL;
+	}
+
 	/* Check if firmware is already loaded (module reload case) */
-	if (hdev->fw.loaded) {
+	if (READ_ONCE(hdev->fw.loaded)) {
 		INFO("Firmware already loaded (%s), skipping download",
 		     hdev->params->fw_name);
 		NRC_HIF_SET_DRV_STATE(hdev, NRC_DRV_START);
@@ -211,21 +218,13 @@ try_probe:
 		return -EINVAL;
 	}
 
-#if defined(CONFIG_SUPPORT_BD)
-	ret = nrc_check_bd(hdev);
-	if (ret) {
-		ERR_HIF("Failed to load Board Data: %d", ret);
-		return -EINVAL;
-	}
-#endif
-
 	ret = nrc_fw_load(hdev);
 	if (ret != 0) {
 		ERR_HIF("Firmware loading failed: %d", ret);
 		return ret;
 	}
 
-	hdev->fw.loaded = true;
+	WRITE_ONCE(hdev->fw.loaded, true);
 	INFO("Firmware loaded: %s", hdev->params->fw_name);
 
 skip_fw_download:
@@ -246,22 +245,13 @@ skip_fw_download:
 	/* Initialization complete - transition to operational state */
 	NRC_HIF_SET_DRV_STATE(hdev, NRC_DRV_RUNNING);
 
-#ifdef CONFIG_SUPPORT_RECOVERY
 	/* Initialize or reset recovery engine based on start type.
 	 * First start: full init. Restart after recovery: reset counters only.
 	 * Error counting is always active for monitoring via debugfs. */
 	if (!hdev->recovery)
 		nrc_recovery_init(hdev);
 	else
-		nrc_recovery_reset(hdev);
-
-	/* Start FW watchdog only when recovery=1 (daemon will handle restart).
-	 * With recovery=0, WDT bark would send netlink with no listener. */
-	if (hdev->params && hdev->params->recovery > 0) {
-		nrc_recovery_wdt_init(hdev, NRC_RECOVERY_WDT_PERIOD_MS);
-		nrc_recovery_wdt_kick(hdev);
-	}
-#endif
+		nrc_recovery_enable(hdev);
 
 	INFO("HAL started successfully (DRV_RUNNING)");
 
@@ -269,7 +259,7 @@ skip_fw_download:
 
 err_return:
 	ERR_HIF("HAL start sequence failed, rolling back...");
-	hdev->fw.loaded = false;
+	WRITE_ONCE(hdev->fw.loaded, false);
 	nrc_hal_stop(hdev);
 	nrc_hif_ops_reset_device();
 	NRC_HIF_SET_DRV_STATE(hdev, NRC_DRV_INIT);
@@ -306,7 +296,8 @@ int nrc_nw_start_fusing(void)
  * nrc_nw_stop - Stop network operation
  *
  * Performs full HAL and hardware shutdown. Integrated from former cleanup logic.
- * Returns 0 on success.
+ *
+ * Return: 0 on success, -EINVAL when there is no HIF device.
  */
 int nrc_nw_stop(void)
 {
@@ -331,18 +322,20 @@ int nrc_nw_stop(void)
 
 	INFO("Stopping HAL");
 
-#ifdef CONFIG_SUPPORT_RECOVERY
-	/* Stop FW watchdog before shutdown */
-	nrc_recovery_wdt_clear(hdev);
-	/* Disable recovery before shutdown to prevent new triggers */
-	nrc_recovery_deinit(hdev);
-#endif
+	/* Stop FW watchdog before shutdown. Only disabled: TX, RX, PS and
+	 * debugfs may still hold it, nrc_hal_hdev_cleanup() frees it.
+	 */
+	nrc_recovery_wdt_disable(hdev);
+	/* Disable recovery before shutdown to prevent new triggers. Not freed
+	 * here: other threads may still hold it (nrc_hal_hdev_cleanup frees) */
+	nrc_recovery_disable(hdev);
 
 	/* 1. Send WIM_CMD_STOP while state is still RUNNING
-	 * This ensures the command is accepted and processed by FW */
-	if (NRC_FW_IS_STARTED(hdev)) {
+	 * This ensures the command is accepted and processed by FW.
+	 * Skipped when no FW is on the chip (see nrc_fw.loaded). */
+	if (NRC_FW_IS_STARTED(hdev) && READ_ONCE(hdev->fw.loaded)) {
 		DBG_HIF("Sending WIM_CMD_STOP before HAL stop");
-		nrc_wim_request(NULL, WIM_CMD_STOP, 0, false, NULL);
+		nrc_wim_send_cmd(WIM_CMD_STOP, GFP_KERNEL);
 		NRC_FW_CLEAR_STARTED(hdev);
 	}
 
@@ -352,9 +345,8 @@ int nrc_nw_stop(void)
 	/* 3. Stop HAL (Rx thread, IRQ handling, GPIOs) */
 	nrc_hal_stop(hdev);
 
-	/* 4. Reset PS state machine (preserve supports_dynamic_ps/timeout
-	 *    which are set once at hw registration and restored via association) */
-	hdev->ps.state = NRC_PS_STATE_WAKE;
+	/* 4. Reset PS state machine (keep timeout: association sets it again) */
+	nrc_ps_write_state(&hdev->ps, NRC_PS_STATE_WAKE);
 	hdev->ps.mode = NRC_PS_NONE;
 	hdev->ps.modem_enabled = false;
 	hdev->ps.wake_pending = false;
@@ -368,7 +360,7 @@ int nrc_nw_stop(void)
 
 	/* 7. Firmware structure cleanup and clear loaded flag */
 	nrc_hal_fw_cleanup(hdev);
-	hdev->fw.loaded = false;
+	WRITE_ONCE(hdev->fw.loaded, false);
 
 	/* 8. Final state transition */
 	NRC_HIF_SET_DRV_STATE(hdev, NRC_DRV_INIT);
@@ -389,7 +381,7 @@ int nrc_hal_fw_init(struct nrc_hif_device *hdev)
 	NRC_HIF_SET_DRV_STATE(hdev, NRC_DRV_INIT);
 
 	/* Save fw.loaded flag before clearing structure (needed for WLAN module reload) */
-	fw_was_loaded = hdev->fw.loaded;
+	fw_was_loaded = READ_ONCE(hdev->fw.loaded);
 
 	/* Initialize firmware structure */
 	memset(&hdev->fw, 0, sizeof(hdev->fw));
@@ -402,7 +394,7 @@ int nrc_hal_fw_init(struct nrc_hif_device *hdev)
 
 	/* If firmware was already loaded (WLAN module reload case), restore flag */
 	if (fw_was_loaded) {
-		hdev->fw.loaded = true;
+		WRITE_ONCE(hdev->fw.loaded, true);
 	}
 
 	/* Initialize firmware state atomics */
@@ -413,30 +405,17 @@ int nrc_hal_fw_init(struct nrc_hif_device *hdev)
 
 	/* Initialize firmware capabilities */
 	hdev->fw.use_ext_lna = false;
-	hdev->fw.recovery_wdt = NULL;
-
-#ifdef CONFIG_SUPPORT_RECOVERY
-	/* Initialize restart mutual exclusion */
-	mutex_init(&hdev->restart_mtx);
-	hdev->restarting = false;
-	init_completion(&hdev->restart_done);
-#endif
 
 	return 0;
 }
 
-void nrc_hal_fw_cleanup(struct nrc_hif_device *hdev)
+static void nrc_hal_fw_cleanup(struct nrc_hif_device *hdev)
 {
 	if (hdev && hdev->fw.priv) {
 		/* Release firmware if loaded */
 		if (hdev->fw.fw) {
 			release_firmware(hdev->fw.fw);
 			hdev->fw.fw = NULL;
-		}
-
-		/* Cleanup recovery watchdog if allocated */
-		if (hdev->fw.recovery_wdt) {
-			hdev->fw.recovery_wdt = NULL;
 		}
 
 		/* Cleanup firmware private data */
@@ -463,13 +442,34 @@ struct nrc_params *nrc_params_alloc(void)
 		return NULL;
 	}
 
-	/* Initialize default values if needed */
-	// params->power_save = 0;
-	// params->sw_enc = 0;
-	// params->ampdu_mode = 1;
-	// params->support_ch_width = 0;
+	/* -1: FW default / off, also when no WLAN frontend syncs them */
+	params->loc_1m_prim_ch = -1;
+	params->bw_4m_2m_prim_loc = -1;
 
 	return params;
+}
+
+/**
+ * nrc_params_clear_names - Free the file and address strings of nrc_params
+ * @params: the parameters
+ *
+ * The first frontend to attach sets them; with no frontend attached they are
+ * cleared so that the next one sets its own.
+ */
+void nrc_params_clear_names(struct nrc_params *params)
+{
+	kfree(params->fw_name);
+	params->fw_name = NULL;
+	kfree(params->bd_name);
+	params->bd_name = NULL;
+	kfree(params->macaddr);
+	params->macaddr = NULL;
+	kfree(params->fw_update_name);
+	params->fw_update_name = NULL;
+	kfree(params->dl_name);
+	params->dl_name = NULL;
+	kfree(params->bl_name);
+	params->bl_name = NULL;
 }
 
 /**
@@ -482,33 +482,7 @@ struct nrc_params *nrc_params_alloc(void)
 void nrc_params_free(struct nrc_params *params)
 {
 	if (params) {
-		/* Free all dynamically allocated string parameters */
-		if (params->fw_name) {
-			kfree(params->fw_name);
-			params->fw_name = NULL;
-		}
-		if (params->bd_name) {
-			kfree(params->bd_name);
-			params->bd_name = NULL;
-		}
-		if (params->macaddr) {
-			kfree(params->macaddr);
-			params->macaddr = NULL;
-		}
-		if (params->fw_update_name) {
-			kfree(params->fw_update_name);
-			params->fw_update_name = NULL;
-		}
-		if (params->dl_name) {
-			kfree(params->dl_name);
-			params->dl_name = NULL;
-		}
-		if (params->bl_name) {
-			kfree(params->bl_name);
-			params->bl_name = NULL;
-		}
-
-		/* Free the structure itself */
+		nrc_params_clear_names(params);
 		kfree(params);
 	}
 }
@@ -538,6 +512,9 @@ struct nrc_debug *nrc_debug_alloc(void)
 void nrc_debug_free(struct nrc_debug *debug)
 {
 	if (debug) {
+		/* The loopback timing array hangs off the structure once the
+		 * debugfs loopback entry has run, in any build. */
+		kfree(debug->time_info_array);
 		kfree(debug);
 	}
 }

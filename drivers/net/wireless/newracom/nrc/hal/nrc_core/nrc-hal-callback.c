@@ -8,7 +8,10 @@
 /* Linux kernel headers */
 #include <linux/kernel.h>
 #include <linux/module.h>
-#include <linux/spinlock.h>
+#include <linux/mutex.h>
+#include <linux/srcu.h>
+#include <linux/vmalloc.h>
+#include <linux/devcoredump.h>
 
 /* Common directory headers - Core */
 #include "nrc.h"
@@ -25,39 +28,27 @@
 #include "nrc-wim-types.h"
 
 /* Local module headers */
-#include "nrc-dump.h"
 #include "wim.h"
 #include "nrc-debug.h"
 #include "nrc-ps.h"
 #include "nrc-fw.h"
 #include "nrc-recovery.h"
+#include "nrc-trx-stats.h"
 #include "hif.h"
 
-/* Multi-Frontend Callback Registration Entry */
-struct nrc_hal_callback_entry {
-	enum nrc_frontend_type type;
-	nrc_hal_callback_fn callback;
-	bool registered;
-};
-
-/* Global callback management */
-static struct {
-	struct nrc_hal_callback_entry frontends[NRC_FRONTEND_MAX];
-	spinlock_t lock;
-	bool spi_registered;
-} hal_callback_mgr = {
-	.frontends =
-		{
-			[NRC_FRONTEND_WLAN] = {.type = NRC_FRONTEND_WLAN,
-					       .callback = NULL,
-					       .registered = false},
-			[NRC_FRONTEND_MCP] = {.type = NRC_FRONTEND_MCP,
-					      .callback = NULL,
-					      .registered = false},
-		},
-	.lock = __SPIN_LOCK_UNLOCKED(hal_callback_mgr.lock),
-	.spi_registered = false,
-};
+/*
+ * Frontend callbacks, one per frontend type. Dispatch runs a callback inside
+ * an SRCU read section (any context but NMI) and unregistering waits for that
+ * section to end, so a frontend that has unregistered may free what its
+ * handlers use. The frontends share one SRCU, so no callback may unregister
+ * a frontend callback, its own or the other frontend's.
+ */
+static int (__rcu *hal_fe_cb[NRC_FRONTEND_MAX])(struct nrc_hal_event_data *ev);
+static DEFINE_MUTEX(hal_callback_lock); /* serialises (un)registration */
+DEFINE_STATIC_SRCU(hal_callback_srcu);
+static bool hal_spi_registered;
+/* frames dropped for want of a frontend (loading or on its way out) */
+static atomic_long_t hal_fe_drops[NRC_FRONTEND_MAX];
 
 /* Forward declarations */
 static int
@@ -88,6 +79,7 @@ static bool
 nrc_hal_handle_failed_to_enter_ps(struct nrc_spi_event_data *backend_event,
 				  struct nrc_hal_event_data *hal_event);
 static bool nrc_hal_handle_loopback(struct sk_buff *skb, struct hif *hif);
+static void nrc_hal_handle_fw_lost(void);
 
 /**
  * nrc_hal_forward_simple_event - Helper for simple event forwarding
@@ -122,8 +114,6 @@ nrc_hal_forward_simple_event(struct nrc_spi_event_data *backend_event,
 int nrc_hal_register_callback(enum nrc_frontend_type type,
 			      nrc_hal_callback_fn callback)
 {
-	unsigned long flags;
-
 	if (!callback) {
 		ERR("Invalid callback function");
 		return -EINVAL;
@@ -134,19 +124,18 @@ int nrc_hal_register_callback(enum nrc_frontend_type type,
 		return -EINVAL;
 	}
 
-	spin_lock_irqsave(&hal_callback_mgr.lock, flags);
+	mutex_lock(&hal_callback_lock);
 
-	if (hal_callback_mgr.frontends[type].registered) {
-		spin_unlock_irqrestore(&hal_callback_mgr.lock, flags);
+	if (rcu_access_pointer(hal_fe_cb[type])) {
+		mutex_unlock(&hal_callback_lock);
 		ERR("HAL callback for frontend type %d already registered",
 			type);
 		return -EBUSY;
 	}
 
-	hal_callback_mgr.frontends[type].callback = callback;
-	hal_callback_mgr.frontends[type].registered = true;
+	rcu_assign_pointer(hal_fe_cb[type], callback);
 
-	spin_unlock_irqrestore(&hal_callback_mgr.lock, flags);
+	mutex_unlock(&hal_callback_lock);
 
 	DBG_HIF("Registered HAL callback for frontend type %d", type);
 	return 0;
@@ -157,35 +146,74 @@ EXPORT_SYMBOL(nrc_hal_register_callback);
  * nrc_hal_unregister_callback - Unregister frontend callback function
  * @type: Frontend type (WLAN, MCP)
  *
+ * Waits for a dispatch still running the callback, so the caller (a frontend
+ * on its way out) may free what it touches. Must not be called from the
+ * callback itself.
+ *
  * Returns: 0 on success, negative error code on failure
  */
 int nrc_hal_unregister_callback(enum nrc_frontend_type type)
 {
-	unsigned long flags;
-
 	if (type >= NRC_FRONTEND_MAX) {
 		ERR("Invalid frontend type %d", type);
 		return -EINVAL;
 	}
 
-	spin_lock_irqsave(&hal_callback_mgr.lock, flags);
+	mutex_lock(&hal_callback_lock);
 
-	if (!hal_callback_mgr.frontends[type].registered) {
-		spin_unlock_irqrestore(&hal_callback_mgr.lock, flags);
+	if (!rcu_access_pointer(hal_fe_cb[type])) {
+		mutex_unlock(&hal_callback_lock);
 		ERR("No HAL callback registered for frontend type %d",
 			type);
 		return -ENOENT;
 	}
 
-	hal_callback_mgr.frontends[type].callback = NULL;
-	hal_callback_mgr.frontends[type].registered = false;
+	RCU_INIT_POINTER(hal_fe_cb[type], NULL);
 
-	spin_unlock_irqrestore(&hal_callback_mgr.lock, flags);
+	mutex_unlock(&hal_callback_lock);
+
+	synchronize_srcu(&hal_callback_srcu);
 
 	DBG_HIF("Unregistered HAL callback for frontend type %d", type);
 	return 0;
 }
 EXPORT_SYMBOL(nrc_hal_unregister_callback);
+
+/**
+ * nrc_hal_drop_event_skb - Free the skb an undeliverable event carries
+ * @event: Event that found no frontend
+ *
+ * An RX frame, a forwarded WIM event and a sent frame to free each hand
+ * their skb to the frontend that receives the event, and that frontend frees
+ * it on every path. With no frontend registered (not loaded, or on its way
+ * out) nobody else would, so the dispatcher drops it here.
+ *
+ * Returns: true if a frame was dropped (an event without one only informs)
+ */
+static bool nrc_hal_drop_event_skb(struct nrc_hal_event_data *event)
+{
+	struct sk_buff *skb = event->data;
+
+	if (!skb)
+		return false;
+
+	switch (event->type) {
+	case NRC_HAL_EVT_RX_READY:
+	case NRC_HAL_EVT_WIM_EVENT:
+		/* Forwarded with the HIF header in place (see
+		 * nrc_hal_handle_rx_data/nrc_hal_handle_wim_data) */
+		NRC_SKB_TRACK_FREE(nrc_hal_core_get_hdev(), skb,
+				   ((struct hif *)skb->data)->type, true, false);
+		break;
+	case NRC_HAL_EVT_FREE_SKB:
+		/* Already counted as freed by nrc_hif_free_skb() */
+		dev_kfree_skb_any(skb);
+		break;
+	default:
+		return false;
+	}
+	return true;
+}
 
 /**
  * nrc_hal_trigger_event - Trigger callback for specific frontend type
@@ -196,10 +224,9 @@ EXPORT_SYMBOL(nrc_hal_unregister_callback);
  */
 int nrc_hal_trigger_event(struct nrc_hal_event_data *event)
 {
-	unsigned long flags;
-	nrc_hal_callback_fn callback = NULL;
-	bool is_registered = false;
-	int ret = 0;
+	nrc_hal_callback_fn callback;
+	long drops;
+	int ret, idx, fe;
 
 	if (!event) {
 		ERR("Invalid HAL event data");
@@ -212,37 +239,44 @@ int nrc_hal_trigger_event(struct nrc_hal_event_data *event)
 		return -EINVAL;
 	}
 
-	/* Copy callback under lock to avoid holding lock during execution */
-	spin_lock_irqsave(&hal_callback_mgr.lock, flags);
+	idx = srcu_read_lock(&hal_callback_srcu);
 
-	if (hal_callback_mgr.frontends[event->frontend_type].registered &&
-	    hal_callback_mgr.frontends[event->frontend_type].callback) {
-		callback = hal_callback_mgr.frontends[event->frontend_type]
-				   .callback;
-		is_registered = true;
-	}
-
-	spin_unlock_irqrestore(&hal_callback_mgr.lock, flags);
-
-	/* Execute callback outside of lock */
-	if (is_registered && callback) {
-		// DBG_HIF("Triggering HAL event type %d to frontend %d", event->type, event->frontend_type);
+	callback = srcu_dereference(hal_fe_cb[event->frontend_type],
+				    &hal_callback_srcu);
+	if (callback) {
 		ret = callback(event);
-		if (ret < 0) {
+		if (ret < 0)
 			ERR("HAL callback for frontend %d returned error: %d",
-				event->frontend_type, ret);
-		}
+			    event->frontend_type, ret);
 	} else {
-		// DBG_HIF("No HAL callback registered for frontend type %d", event->frontend_type);
+		if (nrc_hal_drop_event_skb(event)) {
+			fe = event->frontend_type;
+			drops = atomic_long_inc_return(&hal_fe_drops[fe]);
+			WARN_HIF("frame dropped, no frontend: fe=%d evt=%d drops=%ld",
+				 fe, event->type, drops);
+		}
 		ret = -ENOENT;
 	}
+
+	srcu_read_unlock(&hal_callback_srcu, idx);
 
 	return ret;
 }
 
+/* The FW lost the MCP setup with its WDT reboot; MCP has to re-send it. */
+static void nrc_hal_notify_mcp_fw_ready(void)
+{
+	struct nrc_hal_event_data ev = {
+		.frontend_type = NRC_FRONTEND_MCP,
+		.type = NRC_HAL_EVT_TARGET_NOTI_FW_READY_FROM_WDT,
+	};
+
+	nrc_hal_trigger_event(&ev);
+}
+
 /**
  * nrc_hal_spi_callback_handler - Handle SPI events and forward to WLAN
- * @spi_event: SPI event data
+ * @backend_event: SPI event data
  *
  * Returns: 0 on success, negative error code on failure
  */
@@ -297,14 +331,6 @@ nrc_hal_spi_callback_handler(struct nrc_spi_event_data *backend_event)
 		}
 		should_forward_to_frontend = false;
 		break;
-	case NRC_BACKEND_EVT_RESET_RX:
-		if (hdev) {
-			nrc_wim_reset_hif_rx(hdev);
-		} else {
-			ERR("Invalid hdev pointer in RESET_RX event");
-		}
-		should_forward_to_frontend = false;
-		break;
 
 	case NRC_BACKEND_EVT_TARGET_NOTI_WDT_EXPIRED:
 		should_forward_to_frontend =
@@ -339,23 +365,31 @@ nrc_hal_spi_callback_handler(struct nrc_spi_event_data *backend_event)
 		break;
 
 	case NRC_BACKEND_EVT_TARGET_NOTI_TWT_SERVICE:
+		nrc_ps_twt_sp(nrc_hal_core_get_hdev(), true);
 		should_forward_to_frontend = nrc_hal_forward_simple_event(
 			backend_event, &hal_event,
 			NRC_HAL_EVT_TARGET_NOTI_TWT_SERVICE,
-			"TARGET_NOTI_TWT_SERVICE");
+			NULL); /* per SP: logged once by the frontend (Ps) */
 		break;
 
 	case NRC_BACKEND_EVT_TARGET_NOTI_TWT_QUIET:
+		nrc_ps_twt_sp(nrc_hal_core_get_hdev(), false);
 		should_forward_to_frontend = nrc_hal_forward_simple_event(
 			backend_event, &hal_event,
 			NRC_HAL_EVT_TARGET_NOTI_TWT_QUIET,
-			"TARGET_NOTI_TWT_QUIET");
+			NULL); /* per SP: logged once by the frontend (Ps) */
 		break;
 
 	case NRC_BACKEND_EVT_TARGET_NOTI_BEACON_UPDATED:
 	case NRC_BACKEND_EVT_TARGET_NOTI_FW_ENTER_TO_PS:
 	case NRC_BACKEND_EVT_TARGET_NOTI_PS_READY:
 		/* These events are handled in Backend layer only */
+		should_forward_to_frontend = false;
+		break;
+
+	case NRC_BACKEND_EVT_FW_LOST:
+		/* Reported to frontends through the recovery trigger */
+		nrc_hal_handle_fw_lost();
 		should_forward_to_frontend = false;
 		break;
 
@@ -366,6 +400,8 @@ nrc_hal_spi_callback_handler(struct nrc_spi_event_data *backend_event)
 
 	if (should_forward_to_frontend) {
 		ret = nrc_hal_trigger_event(&hal_event);
+		if (hal_event.type == NRC_HAL_EVT_TARGET_NOTI_FW_READY_FROM_WDT)
+			nrc_hal_notify_mcp_fw_ready();
 	}
 
 	return ret;
@@ -380,7 +416,7 @@ int nrc_hal_callback_init(void)
 {
 	int ret;
 
-	if (hal_callback_mgr.spi_registered) {
+	if (hal_spi_registered) {
 		DBG_HIF("HAL callback already registered, cleaning up first");
 		nrc_hal_callback_cleanup();
 	}
@@ -391,7 +427,7 @@ int nrc_hal_callback_init(void)
 		return ret;
 	}
 
-	hal_callback_mgr.spi_registered = true;
+	hal_spi_registered = true;
 
 	return 0;
 }
@@ -401,20 +437,23 @@ int nrc_hal_callback_init(void)
  */
 void nrc_hal_callback_cleanup(void)
 {
-	unsigned long flags;
 	int i;
 
-	if (hal_callback_mgr.spi_registered) {
+	if (hal_spi_registered) {
 		nrc_spi_unregister_callback();
-		hal_callback_mgr.spi_registered = false;
+		hal_spi_registered = false;
 	}
 
-	spin_lock_irqsave(&hal_callback_mgr.lock, flags);
-	for (i = 0; i < NRC_FRONTEND_MAX; i++) {
-		hal_callback_mgr.frontends[i].callback = NULL;
-		hal_callback_mgr.frontends[i].registered = false;
-	}
-	spin_unlock_irqrestore(&hal_callback_mgr.lock, flags);
+	/*
+	 * Frontends unregister before the HAL goes; one still registered here
+	 * is dropped, and a call of it still running is waited for.
+	 */
+	mutex_lock(&hal_callback_lock);
+	for (i = 0; i < NRC_FRONTEND_MAX; i++)
+		RCU_INIT_POINTER(hal_fe_cb[i], NULL);
+	mutex_unlock(&hal_callback_lock);
+
+	synchronize_srcu(&hal_callback_srcu);
 }
 
 /**
@@ -442,6 +481,7 @@ static bool nrc_hal_handle_wdt_expired(struct nrc_spi_event_data *backend_event,
 	}
 
 	WRN(">>> IRQ 0x7D: WDT EXPIRED >>>");
+	nrc_trx_stats_fw_wdt(); /* the health channel reports the count */
 
 	/*
 	 * If in PS state, need to recover HSPI first.
@@ -469,6 +509,50 @@ static bool nrc_hal_handle_wdt_expired(struct nrc_spi_event_data *backend_event,
 	hal_event->data = backend_event->data;
 	hal_event->data_len = backend_event->data_len;
 	return true;
+}
+
+/**
+ * nrc_hal_handle_fw_lost - Backend found no FW running on the chip
+ *
+ * The chip lost its FW without a WDT notification. Clear fw.loaded so TX and
+ * WIM stop talking to the chip, release the WIM waiters and report it with
+ * the recovery trigger (recoveryd, if running, restarts the driver). The
+ * core does not reload the FW itself.
+ *
+ * Taken only in RUNNING and not during a FW download: during a chip WDT
+ * (REBOOT) or a download (LOADING) the FW is expected to be absent for a
+ * while. fw.loaded is cleared first and the chip checked again afterwards,
+ * so a download that finishes meanwhile (0xDC reload in the IRQ thread) is
+ * not overridden. Reports are serialized whatever thread they come from.
+ */
+static void nrc_hal_handle_fw_lost(void)
+{
+	static DEFINE_MUTEX(fw_lost_lock);
+	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
+
+	if (!hdev)
+		return;
+
+	mutex_lock(&fw_lost_lock);
+
+	if (!READ_ONCE(hdev->fw.loaded) || !NRC_DRV_IS_RUNNING(hdev) ||
+	    atomic_read(&hdev->fw.state) == NRC_FW_LOADING)
+		goto out;
+
+	WRITE_ONCE(hdev->fw.loaded, false);
+	if (atomic_read(&hdev->fw.state) == NRC_FW_LOADING ||
+	    nrc_hif_ops_fw_is_loaded()) {
+		/* FW is being downloaded or is running again */
+		WRITE_ONCE(hdev->fw.loaded, true);
+		goto out;
+	}
+
+	ERR_FW("HAL: FW lost on the chip (drv=%s), stop FW communication",
+	       NRC_DRV_STATE_STR(hdev));
+	nrc_wim_cleanup_pending_responses(hdev);
+	nrc_recovery_start(hdev, "fw_lost");
+out:
+	mutex_unlock(&fw_lost_lock);
 }
 
 /**
@@ -502,6 +586,9 @@ nrc_hal_handle_fw_ready_from_wdt(struct nrc_spi_event_data *backend_event,
 
 	/* Reset slot/credit again to ensure clean state */
 	nrc_hif_reset_slot_credit();
+
+	/* FW reported ready: it is on the chip again (see nrc_fw.loaded) */
+	WRITE_ONCE(hdev->fw.loaded, true);
 
 	/* Set driver state to RUNNING - WDT recovery complete */
 	NRC_HIF_SET_DRV_STATE(hdev, NRC_DRV_RUNNING);
@@ -550,7 +637,7 @@ nrc_hal_handle_request_fw_download(struct nrc_spi_event_data *backend_event,
 
 	/* Skip if FW is already loading or active (duplicate event) */
 	if (atomic_read(&hdev->fw.state) == NRC_FW_LOADING) {
-		DBG_PS("FW download already in progress, ignoring duplicate request");
+		WARN_PS("FW download already in progress, ignoring duplicate request");
 		return false;
 	}
 
@@ -565,23 +652,31 @@ nrc_hal_handle_request_fw_download(struct nrc_spi_event_data *backend_event,
 		nrc_ps_handle_event(hdev, &wake_event);
 	}
 
+	/* The download alone takes ~1.2 s: keep the wake watchdog off it */
+	nrc_ps_wake_wd_kick(hdev, false);
+
 	/* nrc_fw_reload handles FW loading for PS wake scenarios */
 	if (nrc_fw_reload(hdev) != 0) {
 		/*
-		 * FW reload failed (e.g. fw_wait_ready timed out → NRC_FW_FAILED).
+		 * FW download aborted (no ACK from the ROM, file missing).
 		 * The device sent 0xDC but FW never booted, so 0xEC will not arrive.
 		 * Without 0xEC, nrc_ps_handle_fw_ready() is never called, leaving
 		 * the PS state machine stuck in WAKING and the PS dynamic timer
 		 * never restarted — causing the "RX wakeup / timer stops" symptom.
 		 *
-		 * Recover by resetting PS state to WAKE so the next cycle can retry.
+		 * Recover by putting the PS state back to SLEEP and releasing the
+		 * wake line so the next request can retry.
 		 */
 		struct nrc_ps_event_data fail_event = {
 			.event = NRC_PS_EVT_TIMEOUT,
 			.mode  = NRC_PS_NONE,
 		};
 		ERR_PS("FW reload failed after 0xDC wake — PS state recovery");
-		nrc_ps_handle_event(hdev, &fail_event);
+		if (nrc_ps_handle_event(hdev, &fail_event) == -ETIMEDOUT)
+			nrc_ps_wake_gpio_release(hdev);
+	} else {
+		/* Image handed over: 0xEC (or 0x9D) must follow */
+		nrc_ps_wake_wd_kick(hdev, true);
 	}
 
 	/* This event is handled in HAL, no need to forward */
@@ -651,7 +746,7 @@ nrc_hal_handle_failed_to_enter_ps(struct nrc_spi_event_data *backend_event,
 		return false;
 	}
 
-	DBG_PS("HAL: FAILED_TO_ENTER_PS - Processing recovery");
+	WARN_PS("HAL: FW failed to enter PS - recovering");
 
 	/* HAL handles HIF resume */
 	nrc_hif_ops_rx_thread_resume();
@@ -668,6 +763,37 @@ nrc_hal_handle_failed_to_enter_ps(struct nrc_spi_event_data *backend_event,
 	return true;
 }
 
+/*
+ * Hand a firmware core dump to devcoredump: it appears as
+ * /sys/class/devcoredump/devcdN/data, readable by root only, until userspace
+ * reads and releases it or the devcoredump timeout drops it. The buffer
+ * belongs to devcoredump from the call on, whatever happens to the dump;
+ * a dump arriving while this device's previous one is still held is
+ * discarded there. Runs in the RX thread, so it may sleep.
+ */
+static void nrc_hal_fw_coredump(struct nrc_hif_device *hdev, const void *data,
+				size_t len)
+{
+	void *buf;
+
+	if (!hdev || !hdev->dev || !len)
+		return;
+
+	/* without it devcoredump drops every dump unseen: say so, once */
+	if (!IS_ENABLED(CONFIG_DEV_COREDUMP)) {
+		dev_warn_once(hdev->dev,
+			      "firmware core dumps are discarded: kernel built without CONFIG_DEV_COREDUMP\n");
+		return;
+	}
+
+	buf = vmalloc(len);	/* a failure is already reported by vmalloc */
+	if (!buf)
+		return;
+	memcpy(buf, data, len);
+	dev_coredumpv(hdev->dev, buf, len, GFP_KERNEL);
+	INFO_FW("core dump to devcoredump: len=%zu", len);
+}
+
 /**
  * nrc_hal_handle_rx_data - Handle RX data with intelligent routing based on HIF packet type
  * @backend_event: Backend event data containing the received packet
@@ -677,7 +803,7 @@ nrc_hal_handle_failed_to_enter_ps(struct nrc_spi_event_data *backend_event,
  * - HIF_TYPE_FRAME: Always forward to WLAN (802.11 frames)
  * - HIF_TYPE_WIM: Forward to WLAN for WIM processing
  * - HIF_TYPE_LOG: Forward to WLAN for netlink interface
- * - HIF_TYPE_DUMP: Process in HAL for memory dump storage
+ * - HIF_TYPE_DUMP: Process in HAL, firmware core dump to devcoredump
  * - HIF_TYPE_LOOPBACK: Process in HAL for debug testing (DEBUG builds only)
  * - Other types: Forward to WLAN for appropriate handling
  *
@@ -696,24 +822,33 @@ static bool nrc_hal_handle_rx_data(struct nrc_spi_event_data *backend_event,
 	}
 
 	skb = (struct sk_buff *)backend_event->data;
+	hdev = nrc_hal_core_get_hdev();
+	if (!hdev) {
+		NRC_SKB_TRACK_FREE(NULL, skb, HIF_TYPE_FRAME, true, false);
+		return false;
+	}
+
+	/* A frame that cannot be routed is dropped here. It used to go on as
+	 * an RX_READY event without its skb, which every frontend refused, so
+	 * nobody ever freed it. */
 	if (skb->len < sizeof(struct hif)) {
-		DBG_HIF("RX packet too small (%u bytes) for HIF header",
-			skb->len);
-		hal_event->type = NRC_HAL_EVT_RX_READY;
-		return true;
+		NRC_HIF_STAT_ERR(hdev, rx_len_err,
+				 "HIF RX too short: %u bytes, dropped",
+				 skb->len);
+		NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_FRAME, true, false);
+		return false;
 	}
 
 	hif = (struct hif *)skb->data;
-	hdev = nrc_hal_core_get_hdev();
 	// DBG_RX("HAL RX: Analyzing packet type=%u subtype=%u len=%u skb_len=%u",
 	// 	hif->type, hif->subtype, hif->len, skb->len);
 
-	WARN_ON(skb->len != hif->len + sizeof(*hif));
 	if (skb->len != hif->len + sizeof(*hif)) {
-		ERR("HIF length mismatch: skb->len=%u, hif->len=%u",
-			skb->len, hif->len);
-		hal_event->type = NRC_HAL_EVT_RX_READY;
-		return true;
+		NRC_HIF_STAT_ERR(hdev, rx_len_err,
+				 "HIF length mismatch: skb %u hif %u, dropped",
+				 skb->len, hif->len);
+		NRC_SKB_TRACK_FREE(hdev, skb, hif->type, true, false);
+		return false;
 	}
 
 	/* Set basic HAL event properties */
@@ -724,30 +859,37 @@ static bool nrc_hal_handle_rx_data(struct nrc_spi_event_data *backend_event,
 	/* Track FRAME SKB queued for frontend processing (RX path) */
 	NRC_SKB_TRACK_QUEUE(hdev, skb, hif->type, true);
 
-#ifdef CONFIG_SUPPORT_RECOVERY
-	/* FW is alive — kick WDT timers on every valid RX */
+	/* FW is alive - stamp the passive liveness evidence and kick WDT */
+	nrc_trx_stats_hif_rx();
 	nrc_recovery_wdt_kick(hdev);
-#endif
 
 	/* Route based on HIF packet type - following original hif_receive_skb logic */
 	switch (hif->type) {
 	case HIF_TYPE_FRAME:
-		/* Check if this is MCP-specific data that should only go to MCP frontend */
+		/*
+		 * MCP or WLAN? The firmware writes subtype and checksum only into
+		 * the MCP frames it classifies (callback_from_downlink). In every
+		 * other received frame bytes 1-3 of the HIF header still hold the
+		 * first PHY SIG word; on a 1 MHz channel that is MCS[3:1],
+		 * aggregation and length, so a non-aggregated PSDU of 2 (mod 16)
+		 * bytes sent at MCS 0-3 reads as subtype 32/33. Such a frame is
+		 * not MCP (it used to be dropped here as a "checksum mismatch").
+		 * Only a matching checksum makes a frame MCP; the rest go to WLAN.
+		 */
 		if (hif->subtype == HIF_FRAME_SUB_MCP_PROTOCOL ||
 		    hif->subtype == HIF_FRAME_SUB_MCP_DATA) {
 			u8 expected_checksum =
 				HIF_HEADER_CALC_CHECKSUM(hif->type, hif->len);
-			if (hif->flags != expected_checksum) {
-				ERR_HIF("MCP data checksum mismatch: flags=0x%02x, expected=0x%02x type:%d len:%d",
-					hif->flags, expected_checksum,
-					hif->type, hif->len);
-				NRC_SKB_TRACK_FREE(hdev, skb, hif->type, true,
-						   false);
-				return false;
+			if (hif->flags == expected_checksum) {
+				hal_event->frontend_type = NRC_FRONTEND_MCP;
+				return true;
 			}
-
-			/* Set frontend type to MCP */
-			hal_event->frontend_type = NRC_FRONTEND_MCP;
+			atomic_inc(&hdev->stats.rx_sig_subtype); /* hif_stats */
+			DBG_HIF("rx sig subtype to wlan: subtype=%u flags=0x%02x len=%d n=%d",
+				hif->subtype, hif->flags, hif->len,
+				atomic_read(&hdev->stats.rx_sig_subtype));
+			hif->subtype = HIF_FRAME_SUB_DATA_BE;
+			hif->flags = 0;
 		}
 
 		/* All other 802.11 frames (data, management, control) go to WLAN */
@@ -764,7 +906,7 @@ static bool nrc_hal_handle_rx_data(struct nrc_spi_event_data *backend_event,
 	case HIF_TYPE_DUMP:
 		/* Pull HIF header before processing dump data */
 		skb_pull(skb, sizeof(*hif));
-		nrc_dump_store((char *)skb->data, hif->len);
+		nrc_hal_fw_coredump(hdev, skb->data, hif->len);
 		NRC_SKB_TRACK_FREE(hdev, skb, hif->type, true, false);
 		return false; /* Processed in HAL, don't forward to WLAN */
 
@@ -793,7 +935,7 @@ static bool nrc_hal_handle_rx_data(struct nrc_spi_event_data *backend_event,
 
 /**
  * nrc_hal_handle_wim_data - Handle WIM packet processing in HAL
- * @spi_event: Original SPI event
+ * @backend_event: Original SPI event
  * @hal_event: HAL event to be configured for WLAN forwarding
  *
  * Process WIM packets in HAL first. HAL-only WIM commands are handled completely here.
@@ -809,6 +951,19 @@ static bool nrc_hal_handle_wim_data(struct nrc_spi_event_data *backend_event,
 	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
 	enum nrc_hal_event_type wim_event_type;
 	struct wim *wim;
+
+	/*
+	 * The reads below (hif->type, then the WIM header) need a full HIF
+	 * header plus a full WIM header. hif->type is not yet validated here,
+	 * and hdev may be NULL.
+	 */
+	if (skb->len < sizeof(*hif) + sizeof(struct wim)) {
+		NRC_HAL_DROP_INC(wim_trunc);
+		pr_err_ratelimited("nrc: drop truncated WIM (len=%u)\n",
+				   skb->len);
+		NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_WIM, true, false);
+		return false;
+	}
 
 	if (!hdev) {
 		ERR("%s: No HIF device available, dropping WIM packet",
@@ -830,9 +985,6 @@ static bool nrc_hal_handle_wim_data(struct nrc_spi_event_data *backend_event,
 	skb_pull(skb, sizeof(*hif));
 
 	wim = (struct wim *)skb->data;
-
-	// DBG_WIM("Processing subtype %u(%s)", hif->subtype,
-	// 	nrc_wim_subtype_str(hif->subtype));
 
 	/* Determine WIM subtype and handle appropriately */
 	switch (hif->subtype) {
@@ -924,6 +1076,37 @@ static bool nrc_hal_process_wim_request(struct sk_buff *skb, struct hif *hif,
 }
 
 /**
+ * nrc_hal_handle_rf_cal_status - Log the result of the RF calibration page selection
+ * @skb: SKB with HIF header removed
+ * @wim: WIM header info
+ *
+ * WIM_EVENT_RF_CAL_STATUS: the target selected, or failed to select, an RF
+ * calibration page for the country code. Without a usable page the target
+ * forces TX gain 0 (no RF output), so the failure is reported as an error.
+ */
+static void nrc_hal_handle_rf_cal_status(struct sk_buff *skb, struct wim *wim)
+{
+	struct wim_tlv *tlv;
+	struct wim_rf_cal_status_param *st;
+
+	if (wim->n_tlvs < 1 ||
+	    skb->len < sizeof(*wim) + sizeof(struct wim_tlv) + sizeof(*st))
+		return;
+
+	tlv = (struct wim_tlv *)wim->payload;
+	if (tlv->t != WIM_TLV_RF_CAL_STATUS || tlv->l < sizeof(*st))
+		return;
+
+	st = (struct wim_rf_cal_status_param *)tlv->v;
+	if (st->selected)
+		INFO("RF calibration page selected for %c%c/%u",
+		     st->country_code[0], st->country_code[1], st->id);
+	else
+		ERR("No suitable RF calibration page selected for %c%c/%u (TX gain forced to 0: no RF output)",
+		    st->country_code[0], st->country_code[1], st->id);
+}
+
+/**
  * nrc_hal_process_wim_event - Process WIM event in HAL if possible
  * @hdev: HIF device
  * @skb: SKB with HIF header removed
@@ -941,6 +1124,7 @@ static bool nrc_hal_process_wim_request(struct sk_buff *skb, struct hif *hif,
  * - WIM_EVENT_KEEP_ALIVE: System keep-alive
  * - WIM_EVENT_LBT_*: Listen Before Talk events
  * - WIM_EVENT_READY: Firmware ready state
+ * - WIM_EVENT_RF_CAL_STATUS: RF calibration page selection result (log only)
  *
  * WLAN Processing:
  * - WIM_EVENT_SCAN_COMPLETED: IEEE80211 scan management
@@ -972,7 +1156,7 @@ static bool nrc_hal_process_wim_event(struct nrc_hif_device *hdev,
 		break;
 
 	case WIM_EVENT_CREDIT_REPORT:
-		nrc_wim_update_tx_credit(hdev, wim);
+		nrc_wim_update_tx_credit(hdev, wim, skb->len);
 		consumed = true;
 		break;
 
@@ -985,6 +1169,7 @@ static bool nrc_hal_process_wim_event(struct nrc_hif_device *hdev,
 		break;
 
 	case WIM_EVENT_KEEP_ALIVE:
+		complete(&hdev->keep_alive);
 		consumed = true;
 		break;
 
@@ -1016,6 +1201,12 @@ static bool nrc_hal_process_wim_event(struct nrc_hif_device *hdev,
 		consumed = false;
 		break;
 
+	case WIM_EVENT_DCS_SWITCH_REQ:
+	case WIM_EVENT_CHMGR_RELAY:
+		/* channel manager events: the WLAN frontend relays them to chmgrd */
+		consumed = false;
+		break;
+
 	case WIM_EVENT_REQ_DEAUTH_BY_FORCE:
 		/* FW detected abnormal TSF and requests forced disconnection.
 		 * Forward to WLAN frontend which calls ieee80211_connection_loss().
@@ -1023,11 +1214,18 @@ static bool nrc_hal_process_wim_event(struct nrc_hif_device *hdev,
 		consumed = false;
 		break;
 
+	case WIM_EVENT_RF_CAL_STATUS:
+		nrc_hal_handle_rf_cal_status(skb, wim);
+		consumed = true;
+		break;
+
 	/* MCP-specific events - forward to MCP frontend */
 	case WIM_EVENT_MCP_NEXT_GROUP:
 	case WIM_EVENT_MCP_KEEP_ALIVE:
 	case WIM_EVENT_MCP_SCHEDULE_REPORT:
 	case WIM_EVENT_MCP_IMMEDIATE_REPORT:
+	case WIM_EVENT_MCP_SLOT_PRESENCE:
+	case WIM_EVENT_MCP_CHANNEL_CHANGED:
 		expected_checksum =
 			HIF_HEADER_CALC_CHECKSUM(hif->type, hif->len);
 		if (hif->flags != expected_checksum) {
@@ -1066,9 +1264,7 @@ static bool nrc_hal_handle_loopback(struct sk_buff *skb, struct hif *hif)
 	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
 	struct nrc_debug *debug;
 	struct hif_lb_hdr *hif_new;
-	ktime_t *t;
 	u8 *str[] = {"LOOPBACK ", "", "DATA "};
-	u8 *p;
 	u32 *d;
 
 	if (!hdev || !hdev->debug) {
@@ -1084,18 +1280,22 @@ static bool nrc_hal_handle_loopback(struct sk_buff *skb, struct hif *hif)
 	skb_pull(skb, sizeof(*hif));
 
 	/* Original loopback RX processing from hif_receive_skb */
-	t = (ktime_t *)(skb->data + 36);
 	hif_new = (struct hif_lb_hdr *)(skb->data - sizeof(struct hif));
 
 	debug->rcv_time_last = ktime_to_us(ktime_get());
+	/* hif_new->index is echoed back by the chip, so it must be bounded
+	 * against the array the host actually allocated (time_info_count)
+	 * before it is used to index time_info_array. */
 	if (hif_new->subtype == LOOPBACK_MODE_RX_ONLY) {
-		if (debug->time_info_array) {
+		if (debug->time_info_array &&
+		    hif_new->index < debug->time_info_count) {
 			(debug->time_info_array + hif_new->index)->_i =
 				hif_new->index;
 		}
 	}
 	if (hif_new->subtype != LOOPBACK_MODE_TX_ONLY) {
-		if (debug->time_info_array) {
+		if (debug->time_info_array &&
+		    hif_new->index < debug->time_info_count) {
 			(debug->time_info_array + hif_new->index)->_rxt =
 				debug->rcv_time_last;
 		}
@@ -1118,7 +1318,6 @@ static bool nrc_hal_handle_loopback(struct sk_buff *skb, struct hif *hif)
 					       DUMP_PREFIX_NONE, 16, 1,
 					       skb->data - sizeof(struct hif),
 					       8, false);
-				p = skb->data + 36;
 				print_hex_dump(KERN_DEBUG,
 					       str[hif_new->subtype],
 					       DUMP_PREFIX_NONE, 16, 1,
