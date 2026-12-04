@@ -30,6 +30,9 @@
 #include "nrc-wlan-params.h"
 #include "nrc-ps.h"
 
+static int nrc_wlan_nw_init(struct nrc *nw);
+static void nrc_wlan_nw_deinit(struct nrc *nw);
+
 /* Global variables for network device and HIF device */
 static struct nrc *g_nw = NULL;
 static struct ieee80211_hw *g_hw = NULL;
@@ -39,33 +42,17 @@ static int nrc_wlan_workqueue_init(struct nrc *nw);
 static void nrc_wlan_workqueue_deinit(struct nrc *nw);
 
 /**
- * nrc_wlan_hal_early_init - Get network device from HAL and perform HIF probe
- *
- * This function gets the network device already allocated by HAL
- * and performs HIF probe operations.
+ * nrc_wlan_hal_early_init - Allocate the WLAN device on the HAL's HIF device
+ * @hdev: the HIF device WLAN attaches to
  *
  * Returns: 0 on success, negative error code on failure
  */
-int nrc_wlan_hal_early_init(void)
+int nrc_wlan_hal_early_init(struct nrc_hif_device *hdev)
 {
 	int ret;
-	static struct nrc_hif_device *hdev;
 
-	// INFO("WLAN: Starting HAL initialization");
-
-	/* Check if HAL core is initialized and ready */
-	if (!nrc_hal_core_is_init()) {
-		ERR(
-			"HAL Core is not initialized. Please load nrc_core module first.");
-		return -ENODEV;
-	}
-
-	/* Get HIF device allocated during HAL probe */
-	hdev = nrc_hal_core_get_hdev();
-	if (!hdev) {
-		ERR("HIF device not available from HAL");
-		return -ENODEV;
-	}
+	/* Log through the SPI device until the wiphy exists */
+	nrc_dbg_init(hdev->dev);
 
 	/* Allocate MAC80211 hardware in WLAN layer */
 	g_hw = nrc_mac_alloc_hw(sizeof(struct nrc), NRC_DRIVER_NAME);
@@ -82,7 +69,11 @@ int nrc_wlan_hal_early_init(void)
 
 	/* Initialize synchronization primitives and basic fields immediately after allocation */
 	mutex_init(&g_nw->state_mtx);
+	mutex_init(&g_nw->vendor_ie_mtx);
 	spin_lock_init(&g_nw->vif_lock);
+	/* Before the RX callback can run; opened by nrc_mac_start() */
+	spin_lock_init(&g_nw->rx_gate_lock);
+	g_nw->rx_gate_open = false;
 	atomic_set(&g_nw->scan_mode, NRC_SCAN_MODE_IDLE);
 	g_nw->twt_sched = NULL;
 
@@ -140,11 +131,13 @@ void nrc_wlan_hal_early_cleanup(void)
 	}
 
 	/* Free MAC80211 hardware allocated in WLAN layer.
-	 * Clear nrc_debug_dev first: ieee80211_free_hw() releases wiphy->dev which
-	 * nrc_debug_dev points to; any subsequent nrc_dbg_level() call after this
-	 * must not dereference the freed device (falls back to pr_info). */
+	 * Move nrc_debug_dev off the wiphy first: ieee80211_free_hw() releases
+	 * wiphy->dev, while the SPI device outlives this module.
+	 */
 	if (g_hw) {
-		nrc_debug_dev = NULL;
+		struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
+
+		nrc_dbg_init(hdev ? hdev->dev : NULL);
 		nrc_mac_free_hw(g_hw);
 		g_hw = NULL;
 	}
@@ -163,16 +156,6 @@ struct nrc *nrc_wlan_get_nw(void)
 }
 
 /**
- * nrc_wlan_get_hw - Get MAC80211 hardware structure
- *
- * Returns: IEEE80211 hardware pointer or NULL
- */
-struct ieee80211_hw *nrc_wlan_get_hw(void)
-{
-	return g_hw;
-}
-
-/**
  * nrc_wlan_is_initialized - Check if WLAN module is initialized
  *
  * Returns: true if initialized, false otherwise
@@ -183,25 +166,12 @@ bool nrc_wlan_is_initialized(void)
 }
 
 /**
- * nrc_wlan_get_device - Get device pointer from network device
- *
- * Returns: device pointer or NULL
- */
-struct device *nrc_wlan_get_device(void)
-{
-	if (!g_nw)
-		return NULL;
-
-	return g_nw->dev;
-}
-
-/**
  * nrc_wlan_nw_init - Initialize WLAN-specific network device components
  * @nw: Network device
  *
  * Returns: 0 on success, negative error code on failure
  */
-int nrc_wlan_nw_init(struct nrc *nw)
+static int nrc_wlan_nw_init(struct nrc *nw)
 {
 	int ret;
 
@@ -212,19 +182,18 @@ int nrc_wlan_nw_init(struct nrc *nw)
 
 	// DBG_STATE("WLAN: Starting WLAN-specific initialization");
 
-	/* Synchronize WLAN module parameters with nw structure */
-	nrc_wlan_sync_params(nw);
+	nw->beacon_loss_count = NRC_BEACON_LOSS_COUNT;
 
-	/* Initialize vendor SKB pointers */
-	nw->vendor_skb_beacon = NULL;
-	nw->vendor_skb_probe_req = NULL;
-	nw->vendor_skb_probe_rsp = NULL;
-	nw->vendor_skb_assoc_req = NULL;
-
-	/* Initialize WLAN-specific workqueues if needed */
 	ret = nrc_wlan_workqueue_init(nw);
 	if (ret) {
 		ERR("Failed to initialize WLAN workqueues: %d", ret);
+		return ret;
+	}
+
+	/* Synchronize WLAN module parameters with nw structure */
+	ret = nrc_wlan_sync_params(nw);
+	if (ret) {
+		ERR("Failed to synchronize WLAN parameters: %d", ret);
 		return ret;
 	}
 
@@ -235,7 +204,7 @@ int nrc_wlan_nw_init(struct nrc *nw)
  * nrc_wlan_nw_deinit - Cleanup WLAN-specific network device components
  * @nw: Network device
  */
-void nrc_wlan_nw_deinit(struct nrc *nw)
+static void nrc_wlan_nw_deinit(struct nrc *nw)
 {
 	if (!nw) {
 		ERR("Invalid network device for WLAN cleanup");
@@ -243,31 +212,6 @@ void nrc_wlan_nw_deinit(struct nrc *nw)
 	}
 
 	// DBG_STATE("WLAN: Starting WLAN-specific cleanup");
-
-	/* Free vendor SKBs */
-	if (nw->vendor_skb_beacon) {
-		NRC_SKB_TRACK_FREE(nw->hdev, nw->vendor_skb_beacon,
-				   HIF_TYPE_FRAME, false, false);
-		nw->vendor_skb_beacon = NULL;
-	}
-
-	if (nw->vendor_skb_probe_req) {
-		NRC_SKB_TRACK_FREE(nw->hdev, nw->vendor_skb_probe_req,
-				   HIF_TYPE_FRAME, false, false);
-		nw->vendor_skb_probe_req = NULL;
-	}
-
-	if (nw->vendor_skb_probe_rsp) {
-		NRC_SKB_TRACK_FREE(nw->hdev, nw->vendor_skb_probe_rsp,
-				   HIF_TYPE_FRAME, false, false);
-		nw->vendor_skb_probe_rsp = NULL;
-	}
-
-	if (nw->vendor_skb_assoc_req) {
-		NRC_SKB_TRACK_FREE(nw->hdev, nw->vendor_skb_assoc_req,
-				   HIF_TYPE_FRAME, false, false);
-		nw->vendor_skb_assoc_req = NULL;
-	}
 
 	/* Cleanup WLAN-specific workqueues */
 	nrc_wlan_workqueue_deinit(nw);
@@ -287,11 +231,11 @@ static int nrc_wlan_workqueue_init(struct nrc *nw)
 {
 	/* Initialize WLAN-specific delayed work items */
 	INIT_DELAYED_WORK(&nw->roc_finish, nrc_mac_roc_finish);
-	INIT_DELAYED_WORK(&nw->rm_vendor_ie_wowlan_pattern,
-			  nrc_rm_vendor_ie_wowlan_pattern);
 	INIT_DELAYED_WORK(&nw->idle_work, nrc_ps_set_idle_mode_work_handler);
 	INIT_DELAYED_WORK(&nw->beacon_loss_work,
-			  beacon_loss_check_work_handler);
+			  nrc_beacon_loss_check_work_handler);
+	INIT_DELAYED_WORK(&nw->sta_csa_work, nrc_sta_csa_work);
+	INIT_DELAYED_WORK(&nw->ap_tsf_work, nrc_ap_tsf_work);
 
 	return 0;
 }
@@ -304,7 +248,7 @@ static void nrc_wlan_workqueue_deinit(struct nrc *nw)
 {
 	/* Cancel and flush WLAN-specific delayed work items */
 	cancel_delayed_work_sync(&nw->roc_finish);
-	cancel_delayed_work_sync(&nw->rm_vendor_ie_wowlan_pattern);
 	cancel_delayed_work_sync(&nw->idle_work);
 	cancel_delayed_work_sync(&nw->beacon_loss_work);
+	cancel_delayed_work_sync(&nw->sta_csa_work);
 }

@@ -14,6 +14,13 @@
 #include "nrc.h"
 #include "nrc-hif.h"
 
+/*
+ * Host driver SW ID the firmware expects. The firmware reports the SW ID it
+ * was built for in the low 16 bits of spi_sys_reg.sw_id (RegHIF_SW_VERSION);
+ * it must equal the SW_ID file at the repository root.
+ */
+#define NRC_SW_ID 1
+
 struct spi_sys_reg {
 	u8 wakeup; /* 0x0 */
 	u8 status; /* 0x1 */
@@ -131,9 +138,7 @@ struct spi_status_reg {
 /* Object prepended to strut nrc_hif_device */
 struct nrc_spi_priv {
 	struct spi_device *spi;
-#if defined(CONFIG_SPI_USE_DT)
 	struct gpio_desc *reset_gpio;
-#endif
 	/* Legacy HW reset GPIO from spi_reset_gpio module param, used only when
 	 * DT reset-gpios is absent. -1 when unused (DT path or soft-reset). */
 	int reset_gpio_num;
@@ -154,16 +159,6 @@ struct nrc_spi_priv {
 	} hw;
 
 	spinlock_t lock;
-
-#ifdef CONFIG_TRX_BACKOFF
-	atomic_t trx_backoff;
-#endif
-	unsigned long loopback_prev_cnt;
-	unsigned long loopback_total_cnt;
-	unsigned long loopback_last_jiffies;
-	unsigned long loopback_read_usec;
-	unsigned long loopback_write_usec;
-	unsigned long loopback_measure_cnt;
 
 	/* Slot synchronization - protects slot counter operations */
 	struct mutex slot_sync_lock;
@@ -188,7 +183,7 @@ struct nrc_spi_priv {
 	bool power_save_gpio_allocated;
 	int power_save_gpio_number;
 
-	/* Dummy buffer for TX slot padding (prevents OOB access in c_spi_xmit) */
+	/* Dummy buffer for TX slot padding (prevents OOB access in nrc_cspi_xmit) */
 	u8 *dummy_slot;
 
 	/* RX kthread park state tracking - atomic for multi-context safety */
@@ -196,6 +191,22 @@ struct nrc_spi_priv {
 
 	/* Data IRQ throttle state - tracks whether CSPI_EIRQ_S_ENABLE is disabled */
 	bool data_irq_disabled;
+
+	/*
+	 * Set to true while nrc_cspi_enable_irq is called during ROM mode recovery.
+	 * ROM bootloader does not implement SPI write ACK, so writes return 0xFF.
+	 * With this flag _c_spi_write_reg logs that case verbose instead of
+	 * counting it in spi_err.
+	 */
+	bool in_rom_mode_recovery;
+
+	/*
+	 * Set to true by _c_spi_write_reg when a SPI write ACK fails while
+	 * in_rom_mode_recovery is active. Used to distinguish hard WDT crashes
+	 * (ROM bootloader cannot ACK writes) from transient ROM mode states
+	 * that occur during normal firmware boot (where ACK succeeds).
+	 */
+	bool rom_mode_write_failed;
 };
 
 static inline u16 c_spi_num_slots(struct nrc_hif_device *hdev, int dir)
@@ -206,43 +217,56 @@ static inline u16 c_spi_num_slots(struct nrc_hif_device *hdev, int dir)
 	return (hdev->slot[dir].head - hdev->slot[dir].tail);
 }
 
-void c_spi_config(struct nrc_spi_priv *priv, struct nrc_hif_device *hdev);
-int spi_rx_thread(void *data);
-int spi_poll_thread(void *data);
-irqreturn_t spi_irq(int irq, void *data);
-int spi_update_status(struct nrc_hif_device *hdev);
-void spi_reset_slots(struct nrc_hif_device *hdev);
-int spi_read_status(struct spi_device *spi);
-int c_spi_write_reg(struct spi_device *spi, u8 addr, u8 data);
-int _c_spi_write_dummy(struct spi_device *spi);
-void c_spi_enable_irq(struct spi_device *spi, bool enable, u8 mask);
-ssize_t c_spi_read(struct spi_device *spi, u8 *buf, ssize_t size);
-ssize_t c_spi_write(struct spi_device *spi, u8 *buf, ssize_t size);
-ssize_t c_spi_xmit(struct spi_device *spi, u8 *buf, ssize_t size);
-int c_spi_read_regs(struct spi_device *spi, u8 addr, u8 *buf, ssize_t size);
-int spi_read_sys_reg(struct spi_device *spi, struct spi_sys_reg *sys);
-int spi_hif_wait_rom_boot(struct spi_device *spi, struct spi_sys_reg *sys,
-			  unsigned int timeout_ms, bool need_boot);
+/*
+ * Effective number of slots we may actually write into:
+ *   credit = head - tail     (cumulative slot credit advertised by the FW)
+ *   armed  = slot[dir].count  (FW's REAL HW descriptor FIFO occupancy, read
+ *                              from rxq_status on every status update)
+ * In normal steady-state these two are equal. The clamp (min) is
+ * kept as defence-in-depth against any future credit drift.
+ */
+static inline u16 c_spi_avail_slots(struct nrc_hif_device *hdev, int dir)
+{
+	u16 credit, armed;
+
+	if (!hdev)
+		return 0;
+
+	credit = (u16)(hdev->slot[dir].head - hdev->slot[dir].tail);
+	armed  = hdev->slot[dir].count;
+	return (armed < credit) ? armed : credit;
+}
+
+void nrc_cspi_config(struct nrc_spi_priv *priv, struct nrc_hif_device *hdev);
+int nrc_spi_rx_thread(void *data);
+int nrc_spi_poll_thread(void *data);
+irqreturn_t nrc_spi_irq(int irq, void *data);
+int nrc_spi_update_status(struct nrc_hif_device *hdev);
+void nrc_spi_reset_slots(struct nrc_hif_device *hdev);
+void nrc_cspi_enable_irq(struct spi_device *spi, bool enable, u8 mask);
+ssize_t nrc_cspi_read(struct spi_device *spi, u8 *buf, ssize_t size);
+ssize_t nrc_cspi_write(struct spi_device *spi, u8 *buf, ssize_t size);
+ssize_t nrc_cspi_xmit(struct spi_device *spi, u8 *buf, ssize_t size);
+int nrc_cspi_read_regs(struct spi_device *spi, u8 addr, u8 *buf, ssize_t size);
+int nrc_spi_read_sys_reg(struct spi_device *spi, struct spi_sys_reg *sys);
+int nrc_spi_hif_wait_rom_boot(struct spi_device *spi, struct spi_sys_reg *sys,
+			      unsigned int timeout_ms, bool need_boot);
 void nrc_spi_free_irq(struct nrc_spi_priv *priv);
-int nrc_cspi_hw_reset(struct nrc_spi_priv *priv);
-void nrc_cspi_sw_reset(struct spi_device *spi);
+void nrc_spi_stop_threads(struct nrc_spi_priv *priv);
 void nrc_cspi_reset(struct nrc_spi_priv *priv, struct spi_device *spi);
 int nrc_cspi_gpio_alloc(struct spi_device *spi);
 void nrc_cspi_gpio_free(struct spi_device *spi);
 struct nrc_spi_priv *nrc_cspi_alloc(struct spi_device *spi);
 void nrc_cspi_free(struct nrc_spi_priv *priv);
 int nrc_hif_set_model_conf(struct nrc_hif_device *hdev, u16 chip_id);
-void spi_enable_data_interrupt(struct spi_device *spi,
-			       struct nrc_spi_priv *priv, const char *reason);
-void spi_disable_data_interrupt(struct spi_device *spi,
-				struct nrc_spi_priv *priv, const char *reason);
+void nrc_spi_enable_data_interrupt(struct spi_device *spi,
+				   struct nrc_spi_priv *priv, const char *reason);
 
 /* Global SPI private data access */
-extern struct nrc_spi_priv *g_spi_priv;
+extern struct nrc_spi_priv *nrc_g_spi_priv;
 
 /* Helper functions for global SPI private data access */
 struct nrc_spi_priv *nrc_spi_get_priv(void);
-bool nrc_spi_is_initialized(void);
 struct spi_device *nrc_spi_get_device(void);
 
 /*
@@ -271,5 +295,6 @@ struct spi_device *nrc_spi_get_device(void);
 		    _priv->slot_sync_lock_initialized)           \
 			mutex_unlock(&_priv->slot_sync_lock);    \
 	} while (0)
+
 
 #endif

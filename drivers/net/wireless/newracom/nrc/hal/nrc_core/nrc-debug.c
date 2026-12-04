@@ -23,6 +23,7 @@
 
 /* Local module headers */
 #include "nrc-debug.h"
+#include "nrc-trx-stats.h"
 #include "nrc-init.h"
 #include "hif.h"
 #include "nrc-ps.h"
@@ -51,6 +52,34 @@ static int nrc_debugfs_skb_stats_show(struct seq_file *s, void *unused);
 static int nrc_debugfs_skb_stats_open(struct inode *inode, struct file *file);
 
 /* SKB Statistics debugfs file operations */
+struct nrc_hal_drop_stats nrc_hal_drops;
+
+/* rx_drops: one "name value" line per HAL drop counter (read-only) */
+static int nrc_hal_rx_drops_show(struct seq_file *s, void *unused)
+{
+	struct nrc_hal_drop_stats *d = &nrc_hal_drops;
+
+	seq_puts(s, "# module-global: all devices, since module load\n");
+	seq_printf(s, "wim_trunc %d\n", atomic_read(&d->wim_trunc));
+	seq_printf(s, "credit_short %d\n", atomic_read(&d->credit_short));
+	seq_printf(s, "wim_tlv_drop %d\n", atomic_read(&d->wim_tlv_drop));
+	seq_printf(s, "fw_ready_bad %d\n", atomic_read(&d->fw_ready_bad));
+	seq_printf(s, "bd_bad %d\n", atomic_read(&d->bd_bad));
+	return 0;
+}
+
+static int nrc_hal_rx_drops_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, nrc_hal_rx_drops_show, NULL);
+}
+
+static const struct file_operations nrc_hal_rx_drops_ops = {
+	.open		= nrc_hal_rx_drops_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
 static const struct file_operations skb_stats_ops = {
 	.open = nrc_debugfs_skb_stats_open,
 	.read = seq_read,
@@ -78,11 +107,8 @@ static int nrc_debugfs_credit_show(struct seq_file *s, void *unused)
 		int available;
 
 		/* Wrap-around handling */
-		if (hdev->credit.front[i] >= hdev->credit.rear[i]) {
-			room = hdev->credit.front[i] - hdev->credit.rear[i];
-		} else {
-			room = (255 - hdev->credit.rear[i]) + hdev->credit.front[i];
-		}
+		/* front - rear mod 256, as the TX gate counts it */
+		room = (u8)(hdev->credit.front[i] - hdev->credit.rear[i]);
 
 		room = min_t(u8, hdev->credit.credit_max[i], room);
 		available = hdev->credit.credit_max[i] - room;
@@ -188,23 +214,6 @@ DEFINE_SIMPLE_ATTRIBUTE(nrc_debugfs_debug_level_fops,
 			nrc_debugfs_debug_level_read,
 			nrc_debugfs_debug_level_write, "%llu\n");
 
-/* Core module-specific debug mask */
-static int nrc_core_debugfs_debug_read(void *data, u64 *val)
-{
-	*val = nrc_debug_mask;
-	return 0;
-}
-
-static int nrc_core_debugfs_debug_write(void *data, u64 val)
-{
-	nrc_debug_mask = val;
-	return 0;
-}
-
-DEFINE_SIMPLE_ATTRIBUTE(nrc_core_debugfs_debug_fops,
-			nrc_core_debugfs_debug_read,
-			nrc_core_debugfs_debug_write, "%llu\n");
-
 /* ========================================================================
  * Loopback Test Functions (HIF TX queue testing)
  * ======================================================================== */
@@ -264,6 +273,7 @@ static int nrc_debugfs_lb_test_write(void *data, u64 val)
 		if (hdev->debug->time_info_array) {
 			kfree(hdev->debug->time_info_array);
 			hdev->debug->time_info_array = NULL;
+			hdev->debug->time_info_count = 0;
 		}
 
 		hdev->debug->time_info_array = kzalloc(
@@ -272,6 +282,9 @@ static int nrc_debugfs_lb_test_write(void *data, u64 val)
 			ERR_HIF("Failed to alloc time_info_array");
 			return -ENOMEM;
 		}
+		/* Record the element count so the RX path can bound the
+		 * chip-supplied loopback index against it. */
+		hdev->debug->time_info_count = g_lb_count;
 	}
 
 	if (g_lb_subtype < LOOPBACK_MODE_RX_ONLY) {
@@ -568,9 +581,13 @@ static int nrc_debugfs_lb_report_show(struct seq_file *s, void *data)
 			   div_u64(t, diff));
 	}
 
-	/* Detail section */
-	if (g_lb_bunch > 0 && hdev->debug->time_info_array) {
-		int x = g_lb_count < 50 ? g_lb_count : 50;
+	/* Detail section. Walk only the entries the array was allocated with
+	 * (time_info_count): g_lb_count can be changed through debugfs after
+	 * the run. */
+	if (g_lb_bunch > 0 && hdev->debug->time_info_array &&
+	    hdev->debug->time_info_count > 0) {
+		u32 n = hdev->debug->time_info_count;
+		int x = n < 50 ? n : 50;
 		seq_puts(s, "\n########## DETAIL ##########\n");
 		seq_puts(
 			s,
@@ -589,9 +606,9 @@ static int nrc_debugfs_lb_report_show(struct seq_file *s, void *data)
 					 "[----] this frame might be lost.\n");
 			}
 		}
-		if (g_lb_count > 50) {
+		if (n > 50) {
 			LB_RESET_VARS();
-			for (i = 50; i < g_lb_count; i++) {
+			for (i = 50; i < n; i++) {
 				if (c < g_lb_bunch) {
 					sum_tx += LB_SUB(txt);
 					sum_rx += LB_SUB(rxt);
@@ -727,17 +744,10 @@ static const struct file_operations ps_timing_ops = {
 	.release = single_release,
 };
 
-#if defined(DEBUG)
-/* PS Control debugfs */
-static int ps_control_show(struct seq_file *m, void *v)
+/* PS status lines: read-only "ps_status" and the head of "ps_control" */
+static void nrc_ps_status_seq(struct seq_file *m, struct nrc_hif_device *hdev)
 {
-	struct nrc_hif_device *hdev = m->private;
-	unsigned long flags;
-
-	if (!hdev)
-		return -EINVAL;
-
-	spin_lock_irqsave(&hdev->ps.lock, flags);
+	struct nrc_ps_twt_stats *st;
 
 	seq_printf(m, "# NRC Power Save Status\n");
 	seq_printf(m, "# =======================\n\n");
@@ -749,14 +759,67 @@ static int ps_control_show(struct seq_file *m, void *v)
 		   hdev->params->power_save > 0 ? "Yes" : "No");
 	seq_printf(m, "Modem Enabled:        %s\n",
 		   hdev->ps.modem_enabled ? "Yes" : "No");
-	seq_printf(m, "Supports Dynamic PS:  %s\n",
-		   hdev->ps.supports_dynamic_ps ? "Yes" : "No");
 	seq_printf(m, "Dynamic PS Timeout:   %d ms\n", hdev->ps.timeout);
 	seq_printf(m, "Last Sleep Timeout:   %llu ms\n",
 		   hdev->ps.last_sleep_timeout_ms);
 	seq_printf(m, "Wake Pending:         %s\n",
 		   hdev->ps.wake_pending ? "Yes" : "No");
 	seq_printf(m, "\n");
+
+	/* STA TWT session: CI reads these counters */
+	seq_puts(m, "# TWT (STA session)\n");
+	seq_printf(m, "TWT Session:          %s\n",
+		   READ_ONCE(hdev->ps.twt_session) ? "Yes" : "No");
+	seq_printf(m, "TWT In SP:            %s\n",
+		   READ_ONCE(hdev->ps.twt_in_sp) ? "Yes" : "No");
+	st = &hdev->ps.twt_stats;
+	seq_printf(m, "TWT Stats:            sp=%u sleep=%u sleep_held=%u wake_held=%u tx_held=%u tx_out_sp=%u no_sp=%u quiet_lost=%u host_wake=%u period_ms=%u sp_ms_max=%u\n",
+		   st->sp, st->sleep, st->sleep_held, st->wake_held,
+		   st->tx_held, st->tx_out_sp, st->no_sp, st->quiet_lost,
+		   st->host_wake, st->period_ms, st->sp_ms_max);
+	seq_puts(m, "\n");
+}
+
+/* PS status (read-only; kept in production builds for field support and CI) */
+static int ps_status_show(struct seq_file *m, void *v)
+{
+	struct nrc_hif_device *hdev = m->private;
+	unsigned long flags;
+
+	if (!hdev)
+		return -EINVAL;
+
+	spin_lock_irqsave(&hdev->ps.lock, flags);
+	nrc_ps_status_seq(m, hdev);
+	spin_unlock_irqrestore(&hdev->ps.lock, flags);
+	return 0;
+}
+
+static int ps_status_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, ps_status_show, inode->i_private);
+}
+
+static const struct file_operations ps_status_ops = {
+	.owner = THIS_MODULE,
+	.open = ps_status_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+/* PS Control debugfs */
+static int ps_control_show(struct seq_file *m, void *v)
+{
+	struct nrc_hif_device *hdev = m->private;
+	unsigned long flags;
+
+	if (!hdev)
+		return -EINVAL;
+
+	spin_lock_irqsave(&hdev->ps.lock, flags);
+
+	nrc_ps_status_seq(m, hdev);
 
 	/* Module parameters */
 	seq_printf(m, "# Module Parameters\n");
@@ -767,17 +830,15 @@ static int ps_control_show(struct seq_file *m, void *v)
 		   hdev->params->power_save == 1 ? "MODEMSLEEP" :
 		   hdev->params->power_save == 2 ? "DEEPSLEEP_TIM" :
 		   hdev->params->power_save == 3 ? "DEEPSLEEP_NONTIM" : "Unknown");
-	seq_printf(m, "sleep_duration:       [%d, %d] ms\n",
+	seq_printf(m, "sleep_duration:       %d %s\n",
 		   hdev->params->sleep_duration[0],
-		   hdev->params->sleep_duration[1]);
+		   hdev->params->sleep_duration[1] ? "s" : "ms");
 	seq_printf(m, "listen_interval:      %d\n",
 		   hdev->params->listen_interval);
 	seq_printf(m, "bss_max_idle:         %d\n",
 		   hdev->params->bss_max_idle);
 	seq_printf(m, "bss_max_idle_offset:  %d\n",
 		   hdev->params->bss_max_idle_offset);
-	seq_printf(m, "nullfunc_enable:      %s\n",
-		   hdev->params->nullfunc_enable ? "Yes" : "No");
 	seq_printf(m, "extra_ps_timeout:     %d ms\n",
 		   hdev->params->extra_ps_timeout);
 	seq_printf(m, "\n");
@@ -859,11 +920,10 @@ static ssize_t ps_control_write(struct file *file, const char __user *user_buf,
 
 			/* Update params so dynamic PS timer uses new config */
 			hdev->params->power_save = mode;
+			/* sleep_duration is <n>,<unit> (0 = ms, 1 = s): keep the ms */
 			if (timeout > 0) {
-				hdev->params->sleep_duration[0] =
-					timeout / 1000;
-				hdev->params->sleep_duration[1] =
-					(timeout >= 1000) ? 1 : 0;
+				hdev->params->sleep_duration[0] = timeout;
+				hdev->params->sleep_duration[1] = 0;
 			}
 
 			INFO("PS Control: Sleep request (mode=%s, timeout=%d ms)",
@@ -884,7 +944,7 @@ static ssize_t ps_control_write(struct file *file, const char __user *user_buf,
 			spin_lock_irqsave(&hdev->ps.lock, flags);
 
 			/* Force state to WAKE */
-			hdev->ps.state = NRC_PS_STATE_WAKE;
+			nrc_ps_write_state(&hdev->ps, NRC_PS_STATE_WAKE);
 			hdev->ps.mode = NRC_PS_NONE;
 			hdev->ps.wake_pending = false;
 
@@ -914,7 +974,6 @@ static const struct file_operations ps_control_ops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
-#endif /* DEBUG */
 
 /* ========================================================================
  * Firmware Control debugfs
@@ -1022,7 +1081,6 @@ static const struct file_operations fw_control_ops = {
 /* ===========================================================================
  * Recovery Status Debugfs
  * =========================================================================== */
-#ifdef CONFIG_SUPPORT_RECOVERY
 #include "nrc-recovery.h"
 
 static int nrc_debugfs_recovery_show(struct seq_file *s, void *unused)
@@ -1042,9 +1100,6 @@ static int nrc_debugfs_recovery_show(struct seq_file *s, void *unused)
 		return 0;
 	}
 	seq_printf(s, "enabled       : %s\n", r->enabled ? "yes" : "no");
-	seq_printf(s, "mode          : %s\n",
-		   (hdev->params && hdev->params->recovery) ?
-			   "auto-recovery" : "monitor");
 	seq_printf(s, "in_recovery   : %s\n", r->in_recovery ? "yes" : "no");
 	seq_printf(s, "recovery_count: %u\n", r->recovery_count);
 
@@ -1078,13 +1133,9 @@ static int nrc_debugfs_recovery_show(struct seq_file *s, void *unused)
 		   NRC_RECOVERY_TIME_WINDOW_MS,
 		   NRC_RECOVERY_TIME_WINDOW_MS ? "enabled" : "disabled");
 
-	seq_puts(s, "\n--- Mutual Exclusion ---\n");
-	seq_printf(s, "restarting    : %s\n",
-		   hdev->restarting ? "yes" : "no");
-
 	seq_puts(s, "\n--- FW Alive Check ---\n");
-	if (hdev->fw.recovery_wdt) {
-		struct nrc_recovery_wdt *wdt = hdev->fw.recovery_wdt;
+	if (hdev->recovery_wdt) {
+		struct nrc_recovery_wdt *wdt = hdev->recovery_wdt;
 
 		seq_printf(s, "alive_check   : %s\n",
 			   wdt->enable ? "yes" : "no");
@@ -1169,7 +1220,23 @@ static const struct file_operations recovery_status_ops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
-#endif /* CONFIG_SUPPORT_RECOVERY */
+
+/* HIF drops and SPI errors (hdev->stats), counted in every build */
+static int hif_stats_show(struct seq_file *s, void *unused)
+{
+	struct nrc_hif_device *hdev = s->private;
+
+	seq_printf(s, "rx_hdr_err: %d\n",
+		   atomic_read(&hdev->stats.rx_hdr_err));
+	seq_printf(s, "rx_len_err: %d\n",
+		   atomic_read(&hdev->stats.rx_len_err));
+	seq_printf(s, "tx_drop: %d\n", atomic_read(&hdev->stats.tx_drop));
+	seq_printf(s, "spi_err: %d\n", atomic_read(&hdev->stats.spi_err));
+	seq_printf(s, "rx_sig_subtype: %d\n",
+		   atomic_read(&hdev->stats.rx_sig_subtype));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(hif_stats);
 
 #endif /* CONFIG_DEBUG_FS */
 
@@ -1183,14 +1250,11 @@ void nrc_core_init_debugfs(struct nrc_hif_device *hdev)
 	/* Initialize SKB debug control (disabled by default) */
 	hdev->skb_debug_enabled = false;
 
-	/* Create debugfs root directory for core module */
-	nrc_core_debugfs_root = debugfs_create_dir("nrc_core", NULL);
-	if (!nrc_core_debugfs_root) {
-		ERR("Failed to create nrc_core debugfs directory");
-		return;
-	}
+	/* nrc/<dev>/core/ */
+	nrc_core_debugfs_root = debugfs_create_dir("core", hdev->debugfs);
 
 	/* Create common debugfs entries (shared by all frontends) */
+	nrc_trx_stats_debugfs_init(nrc_core_debugfs_root);
 	debugfs_create_file("credit", 0600, nrc_core_debugfs_root, hdev,
 			    &nrc_debugfs_credit_fops);
 	debugfs_create_file("slot", 0600, nrc_core_debugfs_root, hdev,
@@ -1203,36 +1267,40 @@ void nrc_core_init_debugfs(struct nrc_hif_device *hdev)
 	/* Create hdev-specific debugfs entries */
 	debugfs_create_file("skb_stats", 0400, nrc_core_debugfs_root, hdev,
 			    &skb_stats_ops);
+	debugfs_create_file("rx_drops", 0444, nrc_core_debugfs_root, NULL,
+			    &nrc_hal_rx_drops_ops);
 	debugfs_create_bool("skb_debug", 0600, nrc_core_debugfs_root,
 			    &hdev->skb_debug_enabled);
+	debugfs_create_file("hif_stats", 0400, nrc_core_debugfs_root, hdev,
+			    &hif_stats_fops);
 
 	/* Create PS timing debugfs entry */
 	debugfs_create_file("ps_timing", 0400, nrc_core_debugfs_root, hdev,
 			    &ps_timing_ops);
+	debugfs_create_file("ps_status", 0400, nrc_core_debugfs_root, hdev,
+			    &ps_status_ops);
 
-#if defined(DEBUG)
 	/*
 	 * PS and firmware control let a caller drive device state directly, so
 	 * they are debug/test facilities and are not created in production
 	 * builds.
 	 */
-	debugfs_create_file("ps_control", 0600, nrc_core_debugfs_root, hdev,
-			    &ps_control_ops);
-	debugfs_create_file("fw_control", 0600, nrc_core_debugfs_root, hdev,
-			    &fw_control_ops);
-#endif /* DEBUG */
+	if (IS_ENABLED(CONFIG_NRC7394_DEBUG)) {
+		debugfs_create_file("ps_control", 0600, nrc_core_debugfs_root,
+				    hdev, &ps_control_ops);
+		debugfs_create_file("fw_control", 0600, nrc_core_debugfs_root,
+				    hdev, &fw_control_ops);
+	}
 
-#ifdef CONFIG_SUPPORT_RECOVERY
 	/* Create recovery status debugfs entry */
 	debugfs_create_file("recovery", 0600, nrc_core_debugfs_root, hdev,
 			    &recovery_status_ops);
-#endif
 
-#if defined(DEBUG)
 	/* Loopback is a test facility: not created in production builds */
-	loopback_debugfs_root =
-		debugfs_create_dir("loopback", nrc_core_debugfs_root);
-	if (loopback_debugfs_root) {
+	if (IS_ENABLED(CONFIG_NRC7394_DEBUG)) {
+		/* debugfs calls need no error check (an error parent is ignored) */
+		loopback_debugfs_root =
+			debugfs_create_dir("loopback", nrc_core_debugfs_root);
 		debugfs_create_file("test", 0600, loopback_debugfs_root, hdev,
 				    &nrc_debugfs_lb_test_fops);
 		debugfs_create_file("count", 0600, loopback_debugfs_root, hdev,
@@ -1244,9 +1312,6 @@ void nrc_core_init_debugfs(struct nrc_hif_device *hdev)
 		debugfs_create_file("hexdump", 0600, loopback_debugfs_root,
 				    hdev, &nrc_debugfs_lb_hexdump_fops);
 	}
-#endif /* DEBUG */
-
-	INFO("Core debugfs initialized at /sys/kernel/debug/nrc_core/");
 #endif
 }
 
@@ -1256,7 +1321,7 @@ void nrc_core_exit_debugfs(void)
 	/* No loopback template SKB to free - SKBs are created/freed per test */
 
 	/* Remove debugfs directory and all entries */
-	debugfs_remove_recursive(nrc_core_debugfs_root);
+	debugfs_remove(nrc_core_debugfs_root);
 	nrc_core_debugfs_root = NULL;
 	loopback_debugfs_root = NULL;
 #endif
@@ -1324,6 +1389,9 @@ static char *wim_event_str[] = {
 	[WIM_EVENT_MCP_SCHEDULE_REPORT] = "MCP_SCHEDULE_REPORT",
 	[WIM_EVENT_MCP_IMMEDIATE_REPORT] = "MCP_IMMEDIATE_REPORT",
 	[WIM_EVENT_REQ_DEAUTH_BY_FORCE] = "REQ_DEAUTH_BY_FORCE",
+	[WIM_EVENT_MCP_SLOT_PRESENCE] = "MCP_SLOT_PRESENCE",
+	[WIM_EVENT_MCP_CHANNEL_CHANGED] = "MCP_CHANNEL_CHANGED",
+	[WIM_EVENT_RF_CAL_STATUS] = "RF_CAL_STATUS",
 };
 
 const char *nrc_wim_event_str(int event)
@@ -1331,20 +1399,6 @@ const char *nrc_wim_event_str(int event)
 	if (event >= 0 && event < WIM_EVENT_MAX && wim_event_str[event])
 		return wim_event_str[event];
 	return "UNKNOWN";
-}
-
-const char *nrc_wim_subtype_str(u8 subtype)
-{
-	switch (subtype) {
-	case HIF_WIM_SUB_REQUEST:
-		return "REQUEST";
-	case HIF_WIM_SUB_RESPONSE:
-		return "RESPONSE";
-	case HIF_WIM_SUB_EVENT:
-		return "EVENT";
-	default:
-		return "UNKNOWN";
-	}
 }
 
 void nrc_dump_wim(struct sk_buff *skb)

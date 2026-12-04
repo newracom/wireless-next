@@ -8,7 +8,6 @@ obj-$(CONFIG_NRC7394) += nrc_core.o
 nrc_core-y := hif.o \
 	      wim.o \
 	      nrc-init.o \
-	      nrc-dump.o \
 	      nrc-bd.o \
 	      nrc-debug.o \
 	      nrc-hal-callback.o \
@@ -18,4 +17,6 @@ nrc_core-y := hif.o \
 	      nrc-hal-init.o \
 	      nrc-tx.o \
 	      nrc-ps.o \
-	      nrc-recovery.o
+	      nrc-trx-stats.o \
+	      nrc-recovery.o \
+	      nrc-hal-module.o

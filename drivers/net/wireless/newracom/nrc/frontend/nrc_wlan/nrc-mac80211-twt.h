@@ -16,7 +16,6 @@ struct ieee80211_twt_setup_vendor_ie {
 } __packed;
 
 #define NRC_MAX_STA_TWT_AGRT 1
-#define NRC_TWT_VENDOR_IE_ENABLE
 
 #define TWT_DEBUG_IE_FLAG (0)
 #define TWT_DEBUG_TIME_FLAG (1)
@@ -29,18 +28,11 @@ struct nrc;
 void nrc_mac_rx_twt_setup(struct nrc *nw, struct ieee80211_sta *sta,
 			  struct ieee80211_mgmt *mgmt);
 
-void nrc_mac_tx_twt_setup(struct nrc *nw, struct ieee80211_sta *sta,
-			  struct ieee80211_twt_setup *twt);
-
 void nrc_mac_rx_twt_teardown(struct nrc *nw, struct ieee80211_sta *sta,
 			     struct ieee80211_mgmt *mgmt);
 
 /* ops */
-void nrc_mac_add_twt_setup(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
-			   struct ieee80211_twt_setup *twt);
 
-void nrc_mac_twt_teardown_request(struct ieee80211_hw *hw,
-				  struct ieee80211_sta *sta, u8 flowid);
 /* assoc */
 void nrc_mac_rx_twt_setup_assoc_req(struct nrc *nw, struct ieee80211_sta *sta,
 				    struct ieee80211_mgmt *mgmt, size_t len);

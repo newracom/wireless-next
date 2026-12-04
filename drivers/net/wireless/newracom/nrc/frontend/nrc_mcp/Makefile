@@ -11,4 +11,5 @@ nrc-mcp-y := nrc-netlink-driver.o \
 	     nrc-mcp-callback.o \
 	     nrc-mcp-params.o \
 	     nrc-mcp-transmit.o \
-	     nrc-mcp-init.o
+	     nrc-mcp-init.o \
+	     nrc-mcp-module.o

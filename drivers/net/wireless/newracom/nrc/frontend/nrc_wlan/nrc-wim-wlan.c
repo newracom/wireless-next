@@ -6,8 +6,8 @@
  *
  * This file contains WLAN-specific WIM command builders and handlers.
  * These functions use HAL ops wrapper functions (nrc_hal_ops_wim_alloc_skb_vif,
- * nrc_hal_ops_wim_skb_add_tlv, nrc_hal_ops_wim_request) to construct and send
- * WLAN-specific commands to firmware via the core module.
+ * nrc_hal_ops_wim_skb_add_tlv, nrc_hal_ops_wim_send/_send_sync) to construct
+ * and send WLAN-specific commands to firmware via the core module.
  */
 
 /* Linux headers */
@@ -29,20 +29,19 @@
 #include "nrc-mac80211.h"
 #include "nrc-wlan-params.h"
 #include "nrc-s1g.h"
-#if defined(CONFIG_SUPPORT_BD)
-#endif
+#include "nrc-wlan-ext.h"
 
-/**
+/*
  * Rate control mode parameters
  * These are WLAN-specific parameters, not used by core module
  */
-uint8_t ap_rc_mode = 0xff;
-uint8_t sta_rc_mode = 0xff;
-uint8_t ap_rc_default_mcs = 0xff;
-uint8_t sta_rc_default_mcs = 0xff;
+static u8 ap_rc_mode = 0xff;
+static u8 sta_rc_mode = 0xff;
+static u8 ap_rc_default_mcs = 0xff;
+static u8 sta_rc_default_mcs = 0xff;
 
 /* Forward declarations */
-static int wim_request_and_extract_return(struct sk_buff *skb, int timeout);
+static int wim_send_sync_ret(struct sk_buff *skb, int timeout);
 
 /*
  * ===========================================================================
@@ -89,7 +88,8 @@ static void nrc_wim_wlan_add_mac_addr(struct sk_buff *skb, u8 *addr)
  */
 
 int nrc_wim_wlan_change_sta(struct ieee80211_vif *vif,
-			    struct ieee80211_sta *sta, u8 cmd, bool sleep)
+			    struct ieee80211_sta *sta, u8 cmd, bool sleep,
+			    gfp_t gfp)
 {
 	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
 	struct sk_buff *skb;
@@ -119,7 +119,26 @@ int nrc_wim_wlan_change_sta(struct ieee80211_vif *vif,
 	ether_addr_copy(p->addr, sta->addr);
 	p->aid = sta->aid;
 
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	return nrc_hal_ops_wim_send(skb, gfp);
+}
+
+int nrc_wim_wlan_set_sta_txpwr(struct ieee80211_vif *vif,
+				struct ieee80211_sta *sta, u8 txpwr)
+{
+	struct sk_buff *skb;
+	struct wim_sta_txpwr_param *p;
+
+	skb = nrc_hal_ops_wim_alloc_skb_vif(vif, WIM_CMD_SET,
+					    tlv_len(sizeof(*p)));
+	if (!skb)
+		return -ENOMEM;
+	p = nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_STA_TXPWR, sizeof(*p),
+					NULL);
+	*p = (struct wim_sta_txpwr_param){0};
+	ether_addr_copy(p->addr, sta->addr);
+	p->txpwr = txpwr;
+
+	return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 }
 
 static int to_wim_sta_type(enum nl80211_iftype type)
@@ -139,11 +158,9 @@ static int to_wim_sta_type(enum nl80211_iftype type)
 	case NL80211_IFTYPE_P2P_CLIENT:
 		sta_type = WIM_STA_TYPE_P2P_GC;
 		break;
-#ifdef CONFIG_SUPPORT_P2P
 	case NL80211_IFTYPE_P2P_DEVICE:
 		sta_type = WIM_STA_TYPE_P2P_DEVICE;
 		break;
-#endif
 	case NL80211_IFTYPE_MONITOR:
 		sta_type = WIM_STA_TYPE_MONITOR;
 		break;
@@ -153,7 +170,7 @@ static int to_wim_sta_type(enum nl80211_iftype type)
 	case NL80211_IFTYPE_UNSPECIFIED:
 		sta_type = WIM_STA_TYPE_NONE;
 		break;
-#ifdef CONFIG_SUPPORT_IBSS
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 	case NL80211_IFTYPE_ADHOC:
 		sta_type = WIM_STA_TYPE_IBSS;
 		break;
@@ -248,7 +265,7 @@ int nrc_wim_wlan_set_sta_type(struct ieee80211_vif *vif)
 		}
 	}
 
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 }
 
 int nrc_wim_wlan_unset_sta_type(struct ieee80211_vif *vif)
@@ -273,7 +290,7 @@ int nrc_wim_wlan_unset_sta_type(struct ieee80211_vif *vif)
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_STA_TYPE, sizeof(u32),
 				    &sta_type);
 
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 }
 
 /*
@@ -299,7 +316,7 @@ static int nrc_wim_set_sta_mac_addr(struct nrc_hif_device *hdev,
 	p->p2p = p2p;
 	ether_addr_copy(p->addr, addr);
 
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 }
 
 int nrc_wim_wlan_set_p2p_addr(struct ieee80211_vif *vif)
@@ -344,12 +361,8 @@ static struct sk_buff *nrc_wim_alloc_scan_param(struct nrc_hif_device *hdev,
 	if (ies) {
 		size += tlv_len(ies->common_ie_len);
 		size += sizeof(struct wim_tlv);
-#ifdef CONFIG_S1G_CHANNEL
-		size += ies->len[NL80211_BAND_S1GHZ];
-#else
 		size += ies->len[NL80211_BAND_2GHZ];
 		size += ies->len[NL80211_BAND_5GHZ];
-#endif /* ifdef CONFIG_S1G_CHANNEL */
 	}
 
 	if (req_ie_len) {
@@ -368,31 +381,26 @@ static void nrc_wim_build_scan_param(struct nrc_hif_device *hdev,
 {
 	struct wim_scan_param *p;
 	int i;
-#if defined(CONFIG_SUPPORT_BD)
 	int j;
 	bool avail_ch_flag = false;
 	const struct bd_supp_param *supp_ch_list;
-#endif /* defined(CONFIG_SUPPORT_BD) */
 
 	/* WIM_TL_SCAN_PARAM */
 	p = nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_SCAN_PARAM, sizeof(*p),
 					NULL);
 	*p = (struct wim_scan_param){0};
 
-	if (WARN_ON(req->n_channels > WIM_MAX_SCAN_CHANNEL))
+	if (req->n_channels > WIM_MAX_SCAN_CHANNEL) {
+		ERR_WLAN("scan: %u channels, only the first %u are scanned",
+			 req->n_channels, WIM_MAX_SCAN_CHANNEL);
 		req->n_channels = WIM_MAX_SCAN_CHANNEL;
+	}
 
 	p->n_channels = req->n_channels;
 	for (i = 0; i < req->n_channels; i++) {
-#ifdef CONFIG_S1G_CHANNEL
-		p->channel[i] = FREQ_TO_100KHZ(req->channels[i]->center_freq,
-					       req->channels[i]->freq_offset);
-#else
 		p->channel[i] = req->channels[i]->center_freq;
-#endif /* ifdef CONFIG_S1G_CHANNEL */
 	}
 
-#if defined(CONFIG_SUPPORT_BD)
 	supp_ch_list = nrc_s1g_get_supp_ch_list();
 	if (supp_ch_list && supp_ch_list->num_ch) {
 		for (i = 0; i < req->n_channels; i++) {
@@ -411,18 +419,11 @@ static void nrc_wim_build_scan_param(struct nrc_hif_device *hdev,
 		j = 0;
 		for (i = 0; i < req->n_channels; i++) {
 			if (p->channel[i]) {
-#ifdef CONFIG_S1G_CHANNEL
-				p->channel[j] = FREQ_TO_100KHZ(
-					req->channels[i]->center_freq,
-					req->channels[i]->freq_offset);
-#else
 				p->channel[j] = req->channels[i]->center_freq;
-#endif /* ifdef CONFIG_S1G_CHANNEL */
 				j++;
 			}
 		}
 	}
-#endif /* defined(CONFIG_SUPPORT_BD) */
 
 	p->n_ssids = req->n_ssids;
 	for (i = 0; i < req->n_ssids; i++) {
@@ -436,12 +437,8 @@ static void nrc_wim_build_scan_param(struct nrc_hif_device *hdev,
 		int b;
 
 		ie_p = nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_SCAN_BAND_IE,
-#ifdef CONFIG_S1G_CHANNEL
-						   ies->len[NL80211_BAND_S1GHZ],
-#else
 						   ies->len[NL80211_BAND_2GHZ] +
 							   ies->len[NL80211_BAND_5GHZ],
-#endif /* ifdef CONFIG_S1G_CHANNEL */
 						   NULL);
 
 		for (b = NL80211_BAND_2GHZ; b < ARRAY_SIZE(ies->ies); b++) {
@@ -529,10 +526,12 @@ int nrc_wim_wlan_hw_scan(struct ieee80211_vif *vif,
 	skb = nrc_wim_alloc_scan_param(hdev, vif, WIM_CMD_SCAN_START,
 				       req->ie_len, ies,
 				       sizeof(struct wim_scan_param));
+	if (!skb)
+		return -ENOMEM;
 
 	nrc_wim_build_scan_param(hdev, skb, req, ies);
 
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 }
 
 int nrc_wim_wlan_sched_scan_start(struct ieee80211_vif *vif,
@@ -542,7 +541,7 @@ int nrc_wim_wlan_sched_scan_start(struct ieee80211_vif *vif,
 	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
 	struct sk_buff *skb;
 	struct cfg80211_scan_request *scan_req;
-	int i;
+	int i, ret;
 
 	if (!hdev) {
 		ERR_WLAN("Invalid HIF device");
@@ -553,11 +552,6 @@ int nrc_wim_wlan_sched_scan_start(struct ieee80211_vif *vif,
 		ERR_WLAN("Invalid sched scan request");
 		return -EINVAL;
 	}
-
-	skb = nrc_wim_alloc_scan_param(
-		hdev, vif, WIM_CMD_SCHED_SCAN_START, req->ie_len, ies,
-		sizeof(struct wim_sched_scan_param) +
-			sizeof(struct wim_scan_param) + sizeof(struct wim_tlv));
 
 	scan_req = kzalloc(sizeof(struct cfg80211_scan_request) +
 				   req->n_channels *
@@ -588,14 +582,24 @@ int nrc_wim_wlan_sched_scan_start(struct ieee80211_vif *vif,
 		memcpy((u8 *)scan_req->ie, req->ie, req->ie_len);
 	}
 
+	skb = nrc_wim_alloc_scan_param(
+		hdev, vif, WIM_CMD_SCHED_SCAN_START, req->ie_len, ies,
+		sizeof(struct wim_sched_scan_param) +
+			sizeof(struct wim_scan_param) + sizeof(struct wim_tlv));
+	if (!skb) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
 	nrc_wim_build_scan_param(hdev, skb, scan_req, ies);
 
 	nrc_wim_build_sched_scan_param(hdev, skb, req);
 
+	ret = wim_send_sync_ret(skb, WIM_RESP_TIMEOUT * 20);
+out:
 	kfree(scan_req->ie);
 	kfree(scan_req);
-
-	return wim_request_and_extract_return(skb, WIM_RESP_TIMEOUT * 20);
+	return ret;
 }
 
 int nrc_wim_wlan_sched_scan_stop(struct ieee80211_vif *vif)
@@ -609,7 +613,7 @@ int nrc_wim_wlan_sched_scan_stop(struct ieee80211_vif *vif)
 	}
 
 	skb = nrc_hal_ops_wim_alloc_skb_vif(vif, WIM_CMD_SCHED_SCAN_STOP, 0);
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 }
 
 /*
@@ -617,34 +621,6 @@ int nrc_wim_wlan_sched_scan_stop(struct ieee80211_vif *vif)
  * Key Management
  * ===========================================================================
  */
-
-static const char *ieee80211_cipher_str(u32 cipher)
-{
-	switch (cipher) {
-	case WLAN_CIPHER_SUITE_WEP40:
-		return "WEP40";
-	case WLAN_CIPHER_SUITE_WEP104:
-		return "WEP104";
-	case WLAN_CIPHER_SUITE_TKIP:
-		return "TKIP";
-	case WLAN_CIPHER_SUITE_CCMP:
-		return "CCMP";
-	case WLAN_CIPHER_SUITE_CCMP_256:
-		return "CCMP-256";
-	case WLAN_CIPHER_SUITE_GCMP:
-		return "GCMP";
-	case WLAN_CIPHER_SUITE_GCMP_256:
-		return "GCMP-256";
-	case WLAN_CIPHER_SUITE_AES_CMAC:
-		return "BIP-CMAC";
-	case WLAN_CIPHER_SUITE_BIP_GMAC_128:
-		return "BIP-GMAC-128";
-	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
-		return "BIP-GMAC-256";
-	default:
-		return "unknown";
-	}
-}
 
 enum wim_cipher_type nrc_wim_wlan_to_wim_cipher_type(u32 cipher)
 {
@@ -666,20 +642,18 @@ enum wim_cipher_type nrc_wim_wlan_to_wim_cipher_type(u32 cipher)
 	}
 }
 
-u32 nrc_wim_wlan_to_ieee80211_cipher(enum wim_cipher_type cipher)
+/*
+ * Whether the host assigns the TX PN of @key (WIM_KEY_FLAG_HOST_PN): only the
+ * CCMP PTK of an AP or a mesh point. A target in STA mode sends protected
+ * frames of its own while the host sleeps, so it keeps counting the PN there.
+ */
+bool nrc_wim_wlan_key_host_pn(struct ieee80211_vif *vif,
+			      struct ieee80211_key_conf *key)
 {
-	switch (cipher) {
-	case WIM_CIPHER_TYPE_WEP40:
-		return WLAN_CIPHER_SUITE_WEP40;
-	case WIM_CIPHER_TYPE_WEP104:
-		return WLAN_CIPHER_SUITE_WEP104;
-	case WIM_CIPHER_TYPE_TKIP:
-		return WLAN_CIPHER_SUITE_TKIP;
-	case WIM_CIPHER_TYPE_CCMP:
-		return WLAN_CIPHER_SUITE_TKIP;
-	default:
-		return -1;
-	}
+	return (vif->type == NL80211_IFTYPE_AP ||
+		vif->type == NL80211_IFTYPE_MESH_POINT) &&
+	       (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
+	       key->cipher == WLAN_CIPHER_SUITE_CCMP;
 }
 
 int nrc_wim_wlan_install_key(enum set_key_cmd cmd, struct ieee80211_vif *vif,
@@ -706,14 +680,22 @@ int nrc_wim_wlan_install_key(enum set_key_cmd cmd, struct ieee80211_vif *vif,
 	if (key->keyidx > WIM_KEY_MAX_INDEX)
 		return -EINVAL;
 
+	if (key->keylen > WIM_KEY_MAX_LEN) {
+		ERR_WLAN("Key length %u exceeds max %u", key->keylen,
+			 WIM_KEY_MAX_LEN);
+		return -EINVAL;
+	}
+
 	DBG_MAC("install_key VIF%d %s %s/%s idx=%d aid=%d",
 		((struct nrc_vif *)vif->drv_priv)->index,
 		(cmd == SET_KEY) ? "SET" : "DEL",
 		(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ? "PTK" : "GTK",
-		ieee80211_cipher_str(key->cipher), key->keyidx, aid);
+		nrc_cipher_str(key->cipher), key->keyidx, aid);
 
 	skb = nrc_hal_ops_wim_alloc_skb_vif(
 		vif, WIM_CMD_SET_KEY + (cmd - SET_KEY), tlv_len(sizeof(*p)));
+	if (!skb)
+		return -ENOMEM;
 
 	p = nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_KEY_PARAM, sizeof(*p),
 					NULL);
@@ -724,7 +706,7 @@ int nrc_wim_wlan_install_key(enum set_key_cmd cmd, struct ieee80211_vif *vif,
 		addr = sta->addr;
 	} else if (vif->type == NL80211_IFTYPE_AP ||
 		   vif->type == NL80211_IFTYPE_MESH_POINT
-#if defined(CONFIG_SUPPORT_IBSS)
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 		   || vif->type == NL80211_IFTYPE_ADHOC
 #endif
 		   || vif->type == NL80211_IFTYPE_P2P_GO) {
@@ -736,7 +718,7 @@ int nrc_wim_wlan_install_key(enum set_key_cmd cmd, struct ieee80211_vif *vif,
 	if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) {
 		if (!((vif->type == NL80211_IFTYPE_AP) ||
 		      (vif->type == NL80211_IFTYPE_MESH_POINT)
-#if defined(CONFIG_SUPPORT_IBSS)
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 		      || (vif->type == NL80211_IFTYPE_ADHOC)
 #endif
 		      || (vif->type == NL80211_IFTYPE_P2P_GO)))
@@ -757,12 +739,6 @@ int nrc_wim_wlan_install_key(enum set_key_cmd cmd, struct ieee80211_vif *vif,
 
 	ether_addr_copy(p->mac_addr, addr);
 	p->aid = aid;
-	if (key->keylen > WIM_KEY_MAX_LEN) {
-		ERR_WLAN("Key length %u exceeds max %u", key->keylen,
-			 WIM_KEY_MAX_LEN);
-		dev_kfree_skb(skb);
-		return -EINVAL;
-	}
 	memcpy(p->key, key->key, key->keylen);
 	p->cipher_type = cipher;
 	p->key_index = key->keyidx;
@@ -770,14 +746,17 @@ int nrc_wim_wlan_install_key(enum set_key_cmd cmd, struct ieee80211_vif *vif,
 	p->key_flags = (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ?
 			       WIM_KEY_FLAG_PAIRWISE :
 			       WIM_KEY_FLAG_GROUP;
+	if (nrc_wim_wlan_key_host_pn(vif, key))
+		p->key_flags |= WIM_KEY_FLAG_HOST_PN;
 
-	ret = wim_request_and_extract_return(skb, WIM_RESP_TIMEOUT * 10);
+	/* The request consumes @skb and @p: log only locals after it */
+	ret = wim_send_sync_ret(skb, WIM_RESP_TIMEOUT * 10);
 
 	DBG_MAC("install_key VIF%d %s %s/%s idx=%d aid=%d → ret=%d",
 		((struct nrc_vif *)vif->drv_priv)->index,
 		(cmd == SET_KEY) ? "SET" : "DEL",
 		(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ? "PTK" : "GTK",
-		ieee80211_cipher_str(key->cipher), key->keyidx, p->aid, ret);
+		nrc_cipher_str(key->cipher), key->keyidx, aid, ret);
 
 	return ret;
 }
@@ -810,7 +789,7 @@ int nrc_wim_wlan_ampdu_action(struct ieee80211_vif *vif,
 	nrc_wim_wlan_add_mac_addr(skb, sta->addr);
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_TID, sizeof(u16), &tid);
 
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 }
 
 /*
@@ -819,22 +798,63 @@ int nrc_wim_wlan_ampdu_action(struct ieee80211_vif *vif,
  * ===========================================================================
  */
 
-u64 nrc_wim_wlan_get_tsf(struct ieee80211_vif *vif)
+atomic_t nrc_wlan_wim_tlv_drop = ATOMIC_INIT(0);
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_wlan_wim_tlv_drop);
+
+/*
+ * nrc_wim_wlan_get - Read one value from the FW
+ * @arg: value of the request TLV @type (NULL when @arg_len is 0)
+ * @val: receives @len bytes of the reply TLV @type; written only on success
+ *
+ * Return: 0, the nrc_hal_ops_wim_send_sync() error, or -EINVAL unless the
+ * reply is a GET reply holding exactly @len bytes of TLV @type (counted in
+ * nrc_wlan_wim_tlv_drop).
+ */
+int nrc_wim_wlan_get(struct nrc_hif_device *hdev, struct ieee80211_vif *vif,
+		     u16 type, void *arg, u16 arg_len, void *val, u16 len,
+		     int timeout)
+{
+	struct sk_buff *req_skb, *resp_skb;
+	struct wim *wim;
+	int ret;
+
+	req_skb = nrc_hal_ops_wim_alloc_skb_vif(vif, WIM_CMD_GET,
+						tlv_len(arg_len));
+	nrc_hal_ops_wim_skb_add_tlv(req_skb, type, arg_len, arg);
+	ret = nrc_hal_ops_wim_send_sync(req_skb, timeout, false, &resp_skb);
+	if (ret)
+		return ret;
+
+	wim = (struct wim *)resp_skb->data;
+	ret = -EINVAL;
+	if (wim->cmd == WIM_CMD_GET &&
+	    nrc_wim_tlv_get_exact_cnt(&nrc_wlan_wim_tlv_drop,
+				      (struct wim_tlv *)(wim + 1),
+				      resp_skb->data + resp_skb->len, type,
+				      val, len))
+		ret = 0;
+	NRC_SKB_TRACK_WIM_FREE(hdev, resp_skb, wim->cmd, wim->event, true,
+			       false);
+	return ret;
+}
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_wim_wlan_get);
+
+int nrc_wim_wlan_get_tsf(struct ieee80211_vif *vif, u64 *tsf)
 {
 	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
 	struct sk_buff *req_skb, *resp_skb;
 	struct wim *wim;
 	int ret;
-	u64 tsf = 0;
 
+	*tsf = 0;
 	if (!hdev) {
 		ERR_WLAN("Invalid HIF device");
-		return 0;
+		return -ENODEV;
 	}
 
 	req_skb = nrc_hal_ops_wim_alloc_skb_vif(vif, WIM_CMD_GET, tlv_len(0));
 	nrc_hal_ops_wim_skb_add_tlv(req_skb, WIM_TLV_TSF, 0, NULL);
-	ret = nrc_hal_ops_wim_request(req_skb, 0, WIM_RESP_TIMEOUT, false,
+	ret = nrc_hal_ops_wim_send_sync(req_skb, WIM_RESP_TIMEOUT, false,
 				      &resp_skb);
 	if (ret) {
 		ERR_WLAN("Failed to get TSF: %d", ret);
@@ -844,184 +864,12 @@ u64 nrc_wim_wlan_get_tsf(struct ieee80211_vif *vif)
 	wim = (struct wim *)resp_skb->data;
 	if (wim->cmd == WIM_CMD_GET) {
 		struct wim_tlv *tlv = (struct wim_tlv *)(wim + 1);
-		if (tlv->t == WIM_TLV_TSF) {
-			memcpy(&tsf, &tlv->v, tlv->l);
-		}
-	}
-
-	/* Track free of WIM response SKB with parsed cmd/event */
-	NRC_SKB_TRACK_WIM_FREE(hdev, resp_skb, wim->cmd, wim->event, true,
-			       false);
-
-done:
-	return tsf;
-}
-
-/*
- * ===========================================================================
- * APF (Android Packet Filter) Operations
- * ===========================================================================
- */
-
-int nrc_wim_wlan_apf_get_enable(struct nrc_hif_device *hdev, int *enable)
-{
-	struct sk_buff *req_skb, *resp_skb;
-	struct wim *wim;
-	int ret;
-
-	if (!enable) {
-		ERR_WLAN("Invalid enable pointer");
-		return -EINVAL;
-	}
-
-	req_skb = nrc_hal_ops_wim_alloc_skb_vif(0, WIM_CMD_GET, tlv_len(0));
-	nrc_hal_ops_wim_skb_add_tlv(req_skb, WIM_TLV_APF_ENABLE, 0, NULL);
-	ret = nrc_hal_ops_wim_request(req_skb, 0, WIM_RESP_TIMEOUT, false,
-				      &resp_skb);
-	if (ret) {
-		ERR_WLAN("Failed to get APF enable: %d", ret);
-		return ret;
-	}
-
-	wim = (struct wim *)resp_skb->data;
-	if (wim->cmd == WIM_CMD_GET) {
-		struct wim_tlv *tlv = (struct wim_tlv *)(wim + 1);
-		if (tlv->t == WIM_TLV_APF_ENABLE) {
-			memcpy(enable, &tlv->v, tlv->l);
-		}
-	}
-
-	/* Track free of WIM response SKB with parsed cmd/event */
-	NRC_SKB_TRACK_WIM_FREE(hdev, resp_skb, wim->cmd, wim->event, true,
-			       false);
-
-	return 0;
-}
-
-int nrc_wim_wlan_apf_set_enable(struct nrc_hif_device *hdev, int enable)
-{
-	struct sk_buff *req_skb;
-
-	req_skb = nrc_hal_ops_wim_alloc_skb_vif(0, WIM_CMD_SET,
-						tlv_len(sizeof(int)));
-	nrc_hal_ops_wim_skb_add_tlv(req_skb, WIM_TLV_APF_ENABLE, sizeof(int),
-				    &enable);
-
-	return nrc_hal_ops_wim_request(req_skb, 0, 0, false, NULL);
-}
-
-u32 nrc_wim_wlan_apf_get_version(struct nrc_hif_device *hdev)
-{
-	struct sk_buff *req_skb, *resp_skb;
-	struct wim *wim;
-	int ret;
-	u32 version = -1;
-
-	req_skb = nrc_hal_ops_wim_alloc_skb_vif(0, WIM_CMD_GET, tlv_len(0));
-	nrc_hal_ops_wim_skb_add_tlv(req_skb, WIM_TLV_APF_VERSION, 0, NULL);
-	ret = nrc_hal_ops_wim_request(req_skb, 0, WIM_RESP_TIMEOUT, false,
-				      &resp_skb);
-	if (ret) {
-		ERR_WLAN("Failed to get APF version: %d", ret);
-		goto done;
-	}
-
-	wim = (struct wim *)resp_skb->data;
-	if (wim->cmd == WIM_CMD_GET) {
-		struct wim_tlv *tlv = (struct wim_tlv *)(wim + 1);
-		if (tlv->t == WIM_TLV_APF_VERSION) {
-			memcpy(&version, &tlv->v, tlv->l);
-		}
-	}
-
-	/* Track free of WIM response SKB with parsed cmd/event */
-	NRC_SKB_TRACK_WIM_FREE(hdev, resp_skb, wim->cmd, wim->event, true,
-			       false);
-
-done:
-	return version;
-}
-
-u32 nrc_wim_wlan_apf_get_maxlen(struct nrc_hif_device *hdev)
-{
-	struct sk_buff *req_skb, *resp_skb;
-	struct wim *wim;
-	int ret;
-	u32 maxlen = -1;
-
-	req_skb = nrc_hal_ops_wim_alloc_skb_vif(0, WIM_CMD_GET, tlv_len(0));
-	nrc_hal_ops_wim_skb_add_tlv(req_skb, WIM_TLV_APF_MAXLEN, 0, NULL);
-	ret = nrc_hal_ops_wim_request(req_skb, 0, WIM_RESP_TIMEOUT, false,
-				      &resp_skb);
-	if (ret) {
-		ERR_WLAN("Failed to get APF maxlen: %d", ret);
-		goto done;
-	}
-
-	wim = (struct wim *)resp_skb->data;
-	if (wim->cmd == WIM_CMD_GET) {
-		struct wim_tlv *tlv = (struct wim_tlv *)(wim + 1);
-		if (tlv->t == WIM_TLV_APF_MAXLEN) {
-			memcpy(&maxlen, &tlv->v, tlv->l);
-		}
-	}
-
-	/* Track free of WIM response SKB with parsed cmd/event */
-	NRC_SKB_TRACK_WIM_FREE(hdev, resp_skb, wim->cmd, wim->event, true,
-			       false);
-
-done:
-	return maxlen;
-}
-
-int nrc_wim_wlan_apf_set_packet_filter(struct nrc_hif_device *hdev, u8 *program,
-				       size_t len)
-{
-	struct sk_buff *skb;
-
-	skb = nrc_hal_ops_wim_alloc_skb_vif(0, WIM_CMD_SET, tlv_len(len));
-	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_APF_SET_FILTER, len, program);
-
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
-}
-
-int nrc_wim_wlan_apf_get_packet_filter(struct nrc_hif_device *hdev,
-				       u32 src_offset, u8 *host_dst, u32 len)
-{
-	struct sk_buff *req_skb, *resp_skb;
-	struct wim *wim;
-	u64 param;
-	int ret = 0;
-
-	if (len > WIM_MAX_SIZE) {
-		ERR_WLAN("Filter length (%u) exceeds WIM size (%zu)",
-		 len, WIM_MAX_SIZE);
-		return -EMSGSIZE;
-	}
-
-	if (!host_dst) {
-		ERR_WLAN("Invalid host_dst pointer");
-		return -EINVAL;
-	}
-
-	param = (u64)src_offset << 32 | len;
-
-	req_skb = nrc_hal_ops_wim_alloc_skb_vif(0, WIM_CMD_GET, tlv_len(0));
-	nrc_hal_ops_wim_skb_add_tlv(req_skb, WIM_TLV_APF_GET_FILTER,
-				    sizeof(u32) * 2, &param);
-	ret = nrc_hal_ops_wim_request(req_skb, 0, WIM_RESP_TIMEOUT * 10, false,
-				      &resp_skb);
-	if (ret) {
-		ERR_WLAN("Failed to get packet filter: %d", ret);
-		goto done;
-	}
-
-	wim = (struct wim *)resp_skb->data;
-	if (wim->cmd == WIM_CMD_GET) {
-		struct wim_tlv *tlv = (struct wim_tlv *)(wim + 1);
-		if (tlv->t == WIM_TLV_APF_GET_FILTER) {
-			memcpy(host_dst, &tlv->v, tlv->l);
-		}
+		/* FW sets tlv->l: only a complete TSF is a result */
+		if (!nrc_wim_tlv_get_exact_cnt(&nrc_wlan_wim_tlv_drop, tlv, resp_skb->data + resp_skb->len, WIM_TLV_TSF,
+				tsf, sizeof(*tsf)))
+			ret = -EMSGSIZE;
+	} else {
+		ret = -EIO;
 	}
 
 	/* Track free of WIM response SKB with parsed cmd/event */
@@ -1039,56 +887,42 @@ done:
  */
 
 /**
- * wim_request_and_extract_return - Send WIM request and extract return value
- * @skb: WIM request SKB
+ * wim_send_sync_ret - Send a WIM request and return the FW's WIM_TLV_RETURN
+ * @skb: WIM request SKB; consumed on every path
  * @timeout: Timeout in jiffies
  *
- * Internal wrapper around nrc_hal_ops_wim_request() that extracts WIM_TLV_RETURN value.
- * Uses WLAN path (not MCP path).
+ * Uses the WLAN path (not the MCP path).
  *
- * Return: WIM_TLV_RETURN value on success, -1 on failure
+ * Return: the WIM_TLV_RETURN value, the nrc_hal_ops_wim_send_sync() error,
+ * or -EPROTO when the reply has no complete WIM_TLV_RETURN.
  */
-static int wim_request_and_extract_return(struct sk_buff *skb, int timeout)
+static int wim_send_sync_ret(struct sk_buff *skb, int timeout)
 {
 	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
-	struct sk_buff *resp_skb = NULL;
-	struct wim *req_wim, *resp_wim;
-	u16 cmd;
-	int ret = -1;
+	struct sk_buff *resp_skb;
+	struct wim *wim;
+	int val, ret;
 
-	if (!hdev) {
-		ERR_WLAN("Invalid HIF device");
-		/* SKB ownership: caller passed SKB, but nrc_hal_ops_wim_request will free it */
-		nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
-		return -EINVAL;
-	}
+	/* Also fails (and frees skb) without a HIF device */
+	ret = nrc_hal_ops_wim_send_sync(skb, timeout, false, &resp_skb);
+	if (ret)
+		return ret;
 
-	req_wim = (struct wim *)skb->data;
-	cmd = req_wim->cmd;
+	/*
+	 * On success there is a response, and it is one of the request's cmd:
+	 * it was taken from that cmd's response slot.
+	 */
+	wim = (struct wim *)resp_skb->data;
+	/* FW sets tlv->l: only a complete return code is a result */
+	if (nrc_wim_tlv_get_exact_cnt(&nrc_wlan_wim_tlv_drop,
+				      (struct wim_tlv *)(wim + 1),
+				      resp_skb->data + resp_skb->len,
+				      WIM_TLV_RETURN, &val, sizeof(val)))
+		ret = val;
+	else
+		ret = -EPROTO;
 
-	/* Call nrc_hal_ops_wim_request with response pointer */
-	if (nrc_hal_ops_wim_request(skb, 0, timeout, false, &resp_skb) != 0) {
-		/* nrc_hal_ops_wim_request already freed skb on error */
-		return -1;
-	}
-
-	/* Extract WIM_TLV_RETURN value from response */
-	if (resp_skb) {
-		resp_wim = (struct wim *)resp_skb->data;
-		if (cmd == resp_wim->cmd) {
-			struct wim_tlv *tlv = (struct wim_tlv *)(resp_wim + 1);
-			if (tlv->t == WIM_TLV_RETURN) {
-				memcpy(&ret, &tlv->v, tlv->l);
-			}
-		} else {
-			ERR_WLAN("WIM request/response mismatch (%d vs %d)",
-				 cmd, resp_wim->cmd);
-		}
-
-		/* Free response SKB */
-		NRC_SKB_TRACK_WIM_FREE(hdev, resp_skb, resp_wim->cmd,
-				       resp_wim->event, true, false);
-	}
-
+	NRC_SKB_TRACK_WIM_FREE(hdev, resp_skb, wim->cmd, wim->event, true,
+			       false);
 	return ret;
 }

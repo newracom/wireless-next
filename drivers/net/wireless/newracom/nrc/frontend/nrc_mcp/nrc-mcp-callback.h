@@ -14,11 +14,7 @@
 /*
  * MCP Event Processing Functions
  */
-int nrc_mcp_handle_spi_irq(struct nrc_hal_event_data *event);
-int nrc_mcp_handle_rx_ready(struct nrc_hal_event_data *event);
-int nrc_mcp_handle_tx_complete(struct nrc_hal_event_data *event);
 int nrc_mcp_handle_fw_ready(struct nrc_hal_event_data *event);
-int nrc_mcp_handle_error(struct nrc_hal_event_data *event);
 // int nrc_mcp_handle_reg_notifier(struct nrc_hal_event_data *event);
 
 /* MCP Callback System */

@@ -10,7 +10,6 @@ nrc_wlan-y := nrc-mac80211.o \
 	      nrc-twt-sched.o \
 	      nrc-trx.o \
 	      mac80211-ext.o \
-	      nrc-netlink.o \
 	      nrc-s1g.o \
 	      nrc-stats.o \
 	      nrc-pm.o \
@@ -21,5 +20,12 @@ nrc_wlan-y := nrc-mac80211.o \
 	      nrc-wlan-params.o \
 	      nrc-wlan-hal-init.o \
 	      nrc-wlan-init.o \
-	      nrc-apf.o \
-	      nrc-wim-wlan.o
+	      nrc-wim-wlan.o \
+	      nrc-wlan-module.o
+
+# Interface of the WLAN extension module (ext/)
+ifneq ($(CONFIG_NRC7394_WLAN_EXT),)
+nrc_wlan-y += nrc-wlan-ext.o
+endif
+
+obj-$(CONFIG_NRC7394_WLAN_EXT) += ext/

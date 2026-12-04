@@ -36,8 +36,7 @@
  * =========================================================================== */
 
 /* Debug functions */
-void nrc_spi_init_debugfs(struct spi_device *spi);
+struct dentry *nrc_spi_init_debugfs(struct spi_device *spi);
 void nrc_spi_exit_debugfs(void);
-void nrc_spi_debug_info(struct spi_device *spi);
 
 #endif /* _NRC_SPI_DEBUG_H_ */

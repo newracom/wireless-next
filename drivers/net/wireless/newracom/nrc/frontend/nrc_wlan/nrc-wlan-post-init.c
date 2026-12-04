@@ -23,7 +23,7 @@
 /* Local module headers */
 #include "nrc-wlan-post-init.h"
 #include "nrc-mac80211.h"
-#include "nrc-netlink.h"
+#include "nrc-wlan-ext.h"
 #include "nrc-stats.h"
 #include "nrc-twt-sched.h"
 #include "nrc-wlan-hal-init.h"
@@ -97,28 +97,12 @@ int nrc_wlan_post_hal_init(bool restart)
 		return ret;
 	}
 
-	/* Initialize netlink interface */
-	ret = nrc_netlink_init(nw);
-	if (ret) {
-		ERR("WLAN: Failed to initialize netlink");
-		nrc_stats_deinit();
-		return ret;
-	}
-
 	if (!restart) {
-		/* Set wiphy parent device to HAL platform device */
-		struct device *hal_pdev = nrc_hal_core_get_dev();
-		if (hal_pdev) {
-			nw->hw->wiphy->dev.parent = hal_pdev;
-		} else {
-			WARN_WLAN("HAL platform device not available");
-		}
-
 		/* Register hardware with IEEE80211 subsystem */
 		ret = nrc_register_hw(nw, hdev);
 		if (ret) {
 			ERR("WLAN: Failed to register hardware");
-			goto err_netlink_cleanup;
+			return ret;
 		}
 
 		/* Initialize debug filesystem (must be called after ieee80211_register_hw) */
@@ -129,6 +113,9 @@ int nrc_wlan_post_hal_init(bool restart)
 		ieee80211_restart_hw(nw->hw);
 	}
 
+	/* The extension adds its interfaces under the device's debugfs */
+	nrc_wlan_notify_ext_up(nw);
+
 	/* Wake up queues */
 	ieee80211_wake_queues(nw->hw);
 
@@ -136,10 +123,6 @@ int nrc_wlan_post_hal_init(bool restart)
 
 	// dev_debug(nw->dev, "WLAN: Post-HAL initialization complete\n");
 	return 0;
-
-err_netlink_cleanup:
-	nrc_netlink_exit();
-	return ret;
 }
 
 /**
@@ -157,6 +140,14 @@ void nrc_wlan_post_hal_cleanup(bool restart)
 		ERR("No network device available for cleanup");
 		return;
 	}
+
+	/*
+	 * Detach the extension first: it waits for its netlink commands in
+	 * flight, whose end can put the device back to sleep, so the wake-up
+	 * and idle-off below come after them. Also before the device's debugfs
+	 * and hardware go.
+	 */
+	nrc_wlan_notify_ext_down(nw);
 
 	/* Wake up device if sleeping to ensure clean unload */
 	hdev = nw->hdev;
@@ -185,8 +176,6 @@ void nrc_wlan_post_hal_cleanup(bool restart)
 
 	nrc_exit_debugfs(nw);
 
-	nrc_netlink_exit();
-
 	nrc_stats_deinit();
 
 	nrc_twt_sched_deinit(nw);
@@ -200,6 +189,7 @@ void nrc_wlan_post_hal_cleanup(bool restart)
 	/* Cleanup synchronization primitives only on module unload */
 	if (!restart) {
 		mutex_destroy(&nw->state_mtx);
+		mutex_destroy(&nw->vendor_ie_mtx);
 	}
 
 	/* Power save GPIO cleanup is now handled in SPI stop function */

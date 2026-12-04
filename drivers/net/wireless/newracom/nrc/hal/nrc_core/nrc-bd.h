@@ -18,10 +18,9 @@ struct BDF {
 	uint8_t data[];
 };
 
-#if defined(CONFIG_SUPPORT_BD)
 struct wim_bd_param *nrc_read_bd_tx_pwr(struct nrc_hif_device *hdev,
 					uint8_t *cc);
 int nrc_check_bd(struct nrc_hif_device *hdev);
-#endif /* defined(CONFIG_SUPPORT_BD) */
+void nrc_bd_free(struct nrc_hif_device *hdev);
 
 #endif //_NRC_BD_H_

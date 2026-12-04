@@ -7,6 +7,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/skbuff.h>
+#include <linux/delay.h>
 #include <linux/workqueue.h>
 
 /* Networking headers */
@@ -32,31 +33,23 @@
 /* Local module headers */
 #include "nrc-tx.h"
 #include "nrc-ps.h"
+#include "nrc-ps-twt.h"
 #include "wim.h"
 #include "hif.h"
-#ifdef CONFIG_SUPPORT_RECOVERY
 #include "nrc-recovery.h"
-#endif
-
-/*
- * LEGACY CODE - Kept for historical reference only
- * This function searched for obsolete WIM_CMD_SLEEP format with embedded duration.
- * Current PS architecture uses nrc_wim_set_ps() which sends WIM_CMD_SET + WIM_TLV_PS_ENABLE.
- * This format is never generated in current codebase. - 2025-12-02
- */
 
 /**
  * nrc_hif_update_loopback_debug_time - Update loopback debug timing information
  * @hdev: HIF device containing debug information
  * @skb: socket buffer containing HIF data
  *
- * Updates timing information for loopback debugging when DEBUG is enabled.
+ * Updates timing information for loopback debugging with CONFIG_NRC7394_DEBUG.
  * Tracks transmission times and stores them in debug arrays for analysis.
  */
 static void nrc_hif_update_loopback_debug_time(struct nrc_hif_device *hdev,
 					       struct sk_buff *skb)
 {
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 	struct hif_lb_hdr *hif = (struct hif_lb_hdr *)skb->data;
 
 	if (hif->type == HIF_TYPE_LOOPBACK) {
@@ -67,7 +60,8 @@ static void nrc_hif_update_loopback_debug_time(struct nrc_hif_device *hdev,
 		}
 
 		if (hif->subtype != LOOPBACK_MODE_RX_ONLY &&
-		    hdev->debug->time_info_array) {
+		    hdev->debug->time_info_array &&
+		    hif->index < hdev->debug->time_info_count) {
 			(hdev->debug->time_info_array + hif->index)->_i =
 				hif->index;
 			(hdev->debug->time_info_array + hif->index)->_txt =
@@ -81,7 +75,7 @@ static void nrc_hif_update_loopback_debug_time(struct nrc_hif_device *hdev,
  * enum nrc_xmit_result - Result codes for SKB transmission
  * @XMIT_OK: Successfully transmitted and freed
  * @XMIT_REQUEUE: Transmission failed, caller should requeue SKB
- * @XMIT_DROPPED: SKB was freed due to signal interrupt
+ * @XMIT_DROPPED: SKB was freed due to signal interrupt or no FW loaded
  */
 enum nrc_xmit_result {
 	XMIT_OK,
@@ -97,13 +91,26 @@ enum nrc_xmit_result {
  * Waits for xmit availability, transmits the SKB, and frees it on success.
  * This is the shared xmit path used by both WLAN and MCP work handlers.
  *
+ * TX slots are granted only by the FW on the chip. While no FW is on the chip
+ * (fw.loaded is false, see struct nrc_fw), no slot can be granted until the
+ * next FW download, so the SKB is freed instead of being requeued.
+ * Requeueing it would retry every 5 s forever and keep destroy_workqueue()
+ * in nrc_hal_remove() from draining.
+ *
  * Return: XMIT_OK on success, XMIT_REQUEUE if caller should retry,
- *         XMIT_DROPPED if SKB was freed due to interrupt.
+ *         XMIT_DROPPED if SKB was freed due to interrupt or no FW loaded.
  */
 static enum nrc_xmit_result nrc_hif_xmit_skb(struct nrc_hif_device *hdev,
 					     struct sk_buff *skb)
 {
 	int ret;
+
+	if (!READ_ONCE(hdev->fw.loaded)) {
+		WARN_HIF("HIF: no FW loaded (drv=%s), drop skb",
+			 NRC_DRV_STATE_STR(hdev));
+		nrc_hif_free_skb(hdev, skb);
+		return XMIT_DROPPED;
+	}
 
 	DBG_TX("xmit: len=%u %s/%s", skb->len,
 	       nrc_hif_type_str(((struct hif *)skb->data)->type),
@@ -112,11 +119,16 @@ static enum nrc_xmit_result nrc_hif_xmit_skb(struct nrc_hif_device *hdev,
 
 	ret = nrc_hif_ops_wait_for_xmit(skb);
 	if (ret < 0) {
+		if (ret == -1 && !READ_ONCE(hdev->fw.loaded)) {
+			/* FW went away while waiting: no slot will come back */
+			ERR_HIF("HIF: xmit wait timeout, no FW loaded (drv=%s), drop skb",
+				NRC_DRV_STATE_STR(hdev));
+			nrc_hif_free_skb(hdev, skb);
+			return XMIT_DROPPED;
+		}
 		if (ret == -1) {
 			ERR_HIF("HIF: xmit wait timeout, requeue skb");
-#ifdef CONFIG_SUPPORT_RECOVERY
 			nrc_recovery_inc(hdev, NRC_RECOVERY_TX_ERR);
-#endif
 			return XMIT_REQUEUE;
 		}
 		ERR_HIF("HIF: xmit wait interrupted (%d), free skb", ret);
@@ -153,16 +165,15 @@ static enum nrc_xmit_result nrc_hif_xmit_skb(struct nrc_hif_device *hdev,
 	}
 
 	nrc_hif_free_skb(hdev, skb);
-#ifdef CONFIG_SUPPORT_RECOVERY
 	nrc_recovery_zero(hdev, NRC_RECOVERY_TX_ERR);
 	/* TX success means FW is alive — reset WDT like RX path does */
 	nrc_recovery_wdt_kick(hdev);
-#endif
 	return XMIT_OK;
 }
 
 /**
  * nrc_hif_check_wim_priority - Check if WIM queue needs priority over frames
+ * @hdev: HIF device
  * @queue: the queue array to check
  *
  * When processing frame queue (queue[0]), yields to pending WIM commands
@@ -237,6 +248,22 @@ static struct sk_buff *nrc_hif_dequeue_wlan_skb(struct nrc_hif_device *hdev,
 	}
 
 	/* Frame queue */
+	/*
+	 * TWT session between SPs: data waits for the SP (nrc_ps_twt_sp). A
+	 * management frame (e.g. deauth) is never held, nor the data queued
+	 * before it (FIFO order kept).
+	 */
+	if (nrc_ps_twt_hold_tx(hdev)) {
+		if (*skb_frame) {
+			skb_queue_head(&hdev->queue[0], *skb_frame);
+			*skb_frame = NULL;
+		}
+		if (!skb_queue_empty(&hdev->queue[0]) &&
+		    !nrc_hif_queue_has_mgmt(hdev)) {
+			hdev->ps.twt_stats.tx_held++;
+			return NULL;
+		}
+	}
 	/* Yield to WIM if pending (unless PS sleeping) */
 	if (nrc_hif_check_wim_priority(hdev, hdev->queue)) {
 		if (*skb_frame) {
@@ -252,6 +279,14 @@ static struct sk_buff *nrc_hif_dequeue_wlan_skb(struct nrc_hif_device *hdev,
 	} else {
 		skb = skb_dequeue(&hdev->queue[0]);
 	}
+	/*
+	 * data sent between TWT SPs (a race with TWT_QUIET); must stay 0. Data
+	 * leaving ahead of a queued management frame (FIFO) is not counted.
+	 */
+	if (skb && nrc_ps_twt_hold_tx(hdev) &&
+	    ((struct hif *)skb->data)->subtype != HIF_FRAME_SUB_MGMT &&
+	    !nrc_hif_queue_has_mgmt(hdev))
+		hdev->ps.twt_stats.tx_out_sp++;
 	return skb;
 }
 
@@ -287,8 +322,8 @@ void nrc_hif_wlan_work(struct work_struct *work)
 		       NRC_FRAME_QUEUE_LEN(hdev), NRC_WIM_QUEUE_LEN(hdev));
 	}
 
-	/* Check for SLEEPING state timeout */
-	if (nrc_ps_check_sleeping_timeout(&hdev->ps, 1000)) {
+	/* request_sleep ends SLEEPING within NRC_PS_SLEEP_CONFIRM_MS; this covers a lost one */
+	if (nrc_ps_check_sleeping_timeout(&hdev->ps, NRC_PS_SLEEP_CONFIRM_MS + 1000)) {
 		WARN_PS("SLEEPING state timeout, forcing WAKE (queue0=%d, queue1=%d)",
 			NRC_FRAME_QUEUE_LEN(hdev), NRC_WIM_QUEUE_LEN(hdev));
 		nrc_ps_request_wake(hdev, NRC_PS_REASON_HAL_TX_TIMEOUT);
@@ -344,7 +379,7 @@ void nrc_hif_wlan_work(struct work_struct *work)
 	/* Prevent work rescheduling during PS state transitions */
 	if (!NRC_PS_IS_WAKING(hdev) && !NRC_PS_IS_SLEEPING(hdev)) {
 		nrc_hif_reschedule_work(&hdev->queue_pending,
-					NRC_QUEUE_HAS_DATA(hdev),
+					nrc_hif_queue_has_sendable(hdev),
 					hdev->workqueue, &hdev->work);
 	}
 }
@@ -416,7 +451,7 @@ void nrc_hif_mcp_work(struct work_struct *work)
 		/* Clear MCP active flag and resume suspended WLAN TX */
 		atomic_set(&hdev->mcp_active, 0);
 		nrc_hif_reschedule_work(&hdev->queue_pending,
-					NRC_QUEUE_HAS_DATA(hdev),
+					nrc_hif_queue_has_sendable(hdev),
 					hdev->workqueue, &hdev->work);
 	}
 }
@@ -477,4 +512,52 @@ void nrc_tx_cleanup_queues(void)
 			nrc_hif_free_skb(hdev, skb);
 		}
 	}
+}
+
+/**
+ * nrc_hal_tx_has_pending - HAL holds frames/WIMs to send now
+ *
+ * WLAN and MCP queues and TX work in progress; data held for a STA TWT SP is
+ * not counted (it waits for the SP, not for the device).
+ *
+ * Return: true while something is left to send now.
+ */
+bool nrc_hal_tx_has_pending(void)
+{
+	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
+
+	return hdev && (nrc_hif_queue_has_sendable(hdev) ||
+			NRC_MCP_QUEUE_HAS_DATA(hdev) ||
+			atomic_read(&hdev->queue_pending) ||
+			atomic_read(&hdev->mcp_queue_pending));
+}
+
+/**
+ * nrc_hal_tx_flush - Wait until the WLAN queues hold nothing to send now
+ * @timeout_ms: longest wait
+ *
+ * WIMs go first; a deauth at the queue[0] head goes ahead of them. MCP queues
+ * and data held for a STA TWT SP are not waited for. Sleeps: process context.
+ *
+ * Return: 0 when drained, -ENODEV when the device is not started,
+ * -ETIMEDOUT otherwise.
+ */
+int nrc_hal_tx_flush(int timeout_ms)
+{
+	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
+	unsigned long end = jiffies + msecs_to_jiffies(timeout_ms);
+
+	if (!hdev)
+		return -ENODEV;
+
+	while (nrc_hif_queue_has_sendable(hdev) && NRC_DRV_IS_STARTED(hdev) &&
+	       time_before(jiffies, end))
+		usleep_range(10000, 20000);
+	if (!nrc_hif_queue_has_sendable(hdev))
+		return 0;
+	if (!NRC_DRV_IS_STARTED(hdev))
+		return -ENODEV;
+	WARN_TX("flush: frames/WIMs still queued after %d ms (drv=%s ps=%s)",
+		timeout_ms, NRC_DRV_STATE_STR(hdev), NRC_PS_STATE_STR(hdev));
+	return -ETIMEDOUT;
 }
