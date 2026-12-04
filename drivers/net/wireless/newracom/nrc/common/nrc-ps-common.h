@@ -9,6 +9,7 @@
 #define _NRC_PS_COMMON_H_
 
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 
 struct nrc_hif_device;
 
@@ -30,6 +31,38 @@ enum NRC_PS_STATE {
 
 /**
  * enum NRC_PS_REASON - Power save mode change reason codes
+ * @NRC_PS_REASON_MAC_CONFIG_PS_ENABLED: mac80211: PS enabled
+ * @NRC_PS_REASON_MAC_CONFIG_PS_DISABLED: mac80211: PS disabled
+ * @NRC_PS_REASON_MAC_IDLE_ENTER: mac80211: Enter idle
+ * @NRC_PS_REASON_MAC_IDLE_EXIT: mac80211: Exit idle
+ * @NRC_PS_REASON_TARGET_FW_READY: Target: Firmware ready interrupt from PS
+ * @NRC_PS_REASON_TARGET_FAILED_ENTER_PS: Target: Failed to enter PS, recovery needed
+ * @NRC_PS_REASON_DRV_TX_WAKEUP: Driver: TX queue wakeup (data)
+ * @NRC_PS_REASON_DRV_RX_WAKEUP: Driver: RX packet processing wakeup
+ * @NRC_PS_REASON_DRV_BSS_CONFIG: Driver: Prepare for BSS operations (start, config, scan)
+ * @NRC_PS_REASON_DRV_STA_ADD: Driver: Station addition
+ * @NRC_PS_REASON_DRV_STA_REMOVE: Driver: Station removal
+ * @NRC_PS_REASON_DRV_SCAN_START: Driver: Start scan
+ * @NRC_PS_REASON_DRV_SCAN_ABORT: Driver: Abort scan
+ * @NRC_PS_REASON_DRV_ROC_START: Driver: ROC start
+ * @NRC_PS_REASON_DRV_ROC_CANCEL: Driver: ROC cancel
+ * @NRC_PS_REASON_DRV_APF_CONFIG: Driver: APF filter config
+ * @NRC_PS_REASON_DRV_POST_INIT: Driver: Post init sleep
+ * @NRC_PS_REASON_DRV_DYNAMIC_PS: Driver: Dynamic PS timer
+ * @NRC_PS_REASON_DRV_TX_MGMT: Driver: management TX (never held for a TWT SP)
+ * @NRC_PS_REASON_HAL_CALLBACK: HAL: Generic callback (deprecated)
+ * @NRC_PS_REASON_HAL_PS_DYNAMIC: HAL: Dynamic PS work
+ * @NRC_PS_REASON_HAL_TX_TIMEOUT: HAL: TX timeout recovery
+ * @NRC_PS_REASON_HAL_TX_WAKEUP: HAL: TX data in deepsleep
+ * @NRC_PS_REASON_HAL_PS_RECONFIG: HAL: PS mode/timeout reconfig
+ * @NRC_PS_REASON_HAL_SHUTDOWN: HAL: SPI shutdown
+ * @NRC_PS_REASON_HAL_TWT_NO_SP: HAL: no TWT SP came, session ended
+ * @NRC_PS_REASON_HAL_TWT_STOP: HAL: TWT session ended, send what was held
+ * @NRC_PS_REASON_USER_NETLINK_CMD: User: Netlink command
+ * @NRC_PS_REASON_USER_DEBUG_WAKE: User: Debug wakeup
+ * @NRC_PS_REASON_USER_DEBUG_SLEEP: User: Debug sleep
+ * @NRC_PS_REASON_SYS_SUSPEND: System: Suspend/wowlan
+ * @NRC_PS_REASON_MAX: number of reasons
  *
  * Naming convention:
  * - MAC_*  : Requested by mac80211 subsystem (external)
@@ -40,47 +73,47 @@ enum NRC_PS_STATE {
  */
 enum NRC_PS_REASON {
 	/* mac80211 subsystem requests */
-	NRC_PS_REASON_MAC_CONFIG_PS_ENABLED = 0, /* mac80211: PS enabled */
-	NRC_PS_REASON_MAC_CONFIG_PS_DISABLED, /* mac80211: PS disabled */
-	NRC_PS_REASON_MAC_IDLE_ENTER, /* mac80211: Enter idle */
-	NRC_PS_REASON_MAC_IDLE_EXIT, /* mac80211: Exit idle */
+	NRC_PS_REASON_MAC_CONFIG_PS_ENABLED = 0,
+	NRC_PS_REASON_MAC_CONFIG_PS_DISABLED,
+	NRC_PS_REASON_MAC_IDLE_ENTER,
+	NRC_PS_REASON_MAC_IDLE_EXIT,
 
 	/* Firmware/Target initiated */
-	NRC_PS_REASON_TARGET_FW_READY, /* Target: Firmware ready interrupt from PS */
-	NRC_PS_REASON_TARGET_FAILED_ENTER_PS, /* Target: Failed to enter PS, recovery needed */
-	NRC_PS_REASON_TARGET_TWT_SERVICE, /* Target: TWT service period started (stay awake) */
-	NRC_PS_REASON_TARGET_TWT_QUIET,   /* Target: TWT quiet period started (enter sleep) */
+	NRC_PS_REASON_TARGET_FW_READY,
+	NRC_PS_REASON_TARGET_FAILED_ENTER_PS,
 
 	/* Driver-initiated actions */
-	NRC_PS_REASON_DRV_TX_WAKEUP = 10, /* Driver: TX queue wakeup */
-	NRC_PS_REASON_DRV_RX_WAKEUP, /* Driver: RX packet processing wakeup */
-	NRC_PS_REASON_DRV_BSS_CONFIG, /* Driver: Prepare for BSS operations (start, config, scan) */
-	NRC_PS_REASON_DRV_STA_ADD, /* Driver: Station addition */
-	NRC_PS_REASON_DRV_STA_REMOVE, /* Driver: Station removal */
-	NRC_PS_REASON_DRV_SCAN_START, /* Driver: Start scan */
-	NRC_PS_REASON_DRV_SCAN_ABORT, /* Driver: Abort scan */
-	NRC_PS_REASON_DRV_ROC_START, /* Driver: ROC start */
-	NRC_PS_REASON_DRV_ROC_CANCEL, /* Driver: ROC cancel */
-	NRC_PS_REASON_DRV_APF_CONFIG, /* Driver: APF filter config */
-	NRC_PS_REASON_DRV_POST_INIT, /* Driver: Post init sleep */
-	NRC_PS_REASON_DRV_DYNAMIC_PS, /* Driver: Dynamic PS timer */
+	NRC_PS_REASON_DRV_TX_WAKEUP = 10,
+	NRC_PS_REASON_DRV_RX_WAKEUP,
+	NRC_PS_REASON_DRV_BSS_CONFIG,
+	NRC_PS_REASON_DRV_STA_ADD,
+	NRC_PS_REASON_DRV_STA_REMOVE,
+	NRC_PS_REASON_DRV_SCAN_START,
+	NRC_PS_REASON_DRV_SCAN_ABORT,
+	NRC_PS_REASON_DRV_ROC_START,
+	NRC_PS_REASON_DRV_ROC_CANCEL,
+	NRC_PS_REASON_DRV_APF_CONFIG,
+	NRC_PS_REASON_DRV_POST_INIT,
+	NRC_PS_REASON_DRV_DYNAMIC_PS,
+	NRC_PS_REASON_DRV_TX_MGMT,
 
 	/* HAL/Backend layer triggers */
-	NRC_PS_REASON_HAL_CALLBACK =
-		30, /* HAL: Generic callback (deprecated) */
-	NRC_PS_REASON_HAL_PS_DYNAMIC, /* HAL: Dynamic PS work */
-	NRC_PS_REASON_HAL_TX_TIMEOUT, /* HAL: TX timeout recovery */
-	NRC_PS_REASON_HAL_TX_WAKEUP, /* HAL: TX data in deepsleep */
-	NRC_PS_REASON_HAL_PS_RECONFIG, /* HAL: PS mode/timeout reconfig */
-	NRC_PS_REASON_HAL_SHUTDOWN, /* HAL: SPI shutdown */
+	NRC_PS_REASON_HAL_CALLBACK = 30,
+	NRC_PS_REASON_HAL_PS_DYNAMIC,
+	NRC_PS_REASON_HAL_TX_TIMEOUT,
+	NRC_PS_REASON_HAL_TX_WAKEUP,
+	NRC_PS_REASON_HAL_PS_RECONFIG,
+	NRC_PS_REASON_HAL_SHUTDOWN,
+	NRC_PS_REASON_HAL_TWT_NO_SP,
+	NRC_PS_REASON_HAL_TWT_STOP,
 
 	/* User space commands */
-	NRC_PS_REASON_USER_NETLINK_CMD = 40, /* User: Netlink command */
-	NRC_PS_REASON_USER_DEBUG_WAKE, /* User: Debug wakeup */
-	NRC_PS_REASON_USER_DEBUG_SLEEP, /* User: Debug sleep */
+	NRC_PS_REASON_USER_NETLINK_CMD = 40,
+	NRC_PS_REASON_USER_DEBUG_WAKE,
+	NRC_PS_REASON_USER_DEBUG_SLEEP,
 
 	/* System events */
-	NRC_PS_REASON_SYS_SUSPEND = 50, /* System: Suspend/wowlan */
+	NRC_PS_REASON_SYS_SUSPEND = 50,
 
 	NRC_PS_REASON_MAX
 };
@@ -94,28 +127,39 @@ struct nrc_ps_mode_data {
 
 /**
  * enum NRC_PS_EVENT - Power save state machine events
+ * @NRC_PS_EVT_SLEEP_REQ: Request to enter sleep mode
+ * @NRC_PS_EVT_WAKE_REQ: Request to wake up (TX/RX)
+ * @NRC_PS_EVT_FW_READY: FW signaled ready after wake
+ * @NRC_PS_EVT_SLEEP_DONE: FW entered sleep successfully
+ * @NRC_PS_EVT_SLEEP_FAIL: FW failed to enter sleep
+ * @NRC_PS_EVT_TIMEOUT: Timeout occurred
+ * @NRC_PS_EVT_MAX: number of events
  *
  * Events that trigger state transitions in the PS state machine.
  * All state transitions are handled through nrc_ps_handle_event().
  */
 enum NRC_PS_EVENT {
-	NRC_PS_EVT_SLEEP_REQ, /* Request to enter sleep mode */
-	NRC_PS_EVT_WAKE_REQ, /* Request to wake up (TX/RX) */
-	NRC_PS_EVT_FW_READY, /* FW signaled ready after wake */
-	NRC_PS_EVT_SLEEP_DONE, /* FW entered sleep successfully */
-	NRC_PS_EVT_SLEEP_FAIL, /* FW failed to enter sleep */
-	NRC_PS_EVT_TIMEOUT, /* Timeout occurred */
+	NRC_PS_EVT_SLEEP_REQ,
+	NRC_PS_EVT_WAKE_REQ,
+	NRC_PS_EVT_FW_READY,
+	NRC_PS_EVT_SLEEP_DONE,
+	NRC_PS_EVT_SLEEP_FAIL,
+	NRC_PS_EVT_TIMEOUT,
 	NRC_PS_EVT_MAX
 };
 
 /**
  * struct nrc_ps_event_data - Event data for state machine
+ * @event: Event delivered to the state machine
+ * @mode: Target mode for SLEEP_REQ
+ * @timeout_ms: Timeout for operations
+ * @reason: Reason for state change
  */
 struct nrc_ps_event_data {
 	enum NRC_PS_EVENT event;
-	enum NRC_PS_MODE mode; /* Target mode for SLEEP_REQ */
-	int timeout_ms; /* Timeout for operations */
-	enum NRC_PS_REASON reason; /* Reason for state change */
+	enum NRC_PS_MODE mode;
+	int timeout_ms;
+	enum NRC_PS_REASON reason;
 };
 
 /* PS Timing Event Structure for debugfs monitoring */
@@ -130,20 +174,30 @@ struct nrc_ps_timing_event {
 	bool is_sleep; /* true=sleep, false=wake */
 };
 
+/* STA TWT counters (ps_status "TWT Stats:", read by CI) */
+struct nrc_ps_twt_stats {
+	u32 sp; /* SPs (TWT_SERVICE) */
+	u32 sleep; /* sleep requests sent at an SP end */
+	u32 sleep_held; /* sleep requests refused: in an SP or just before one */
+	u32 wake_held; /* data wake requests left to the next SP */
+	u32 tx_held; /* data dequeues held until the SP */
+	u32 tx_out_sp; /* data frames sent outside an SP (must stay 0) */
+	u32 no_sp; /* sessions ended for a missing SP */
+	u32 quiet_lost; /* SPs ended by time: TWT_QUIET did not come */
+	u32 host_wake; /* host wakes from a TWT sleep (not the FW's SP wake) */
+	u32 period_ms; /* last SP start to SP start */
+	u32 sp_ms_max; /* longest SP (TWT_SERVICE to its end) */
+};
+
 typedef struct {
 	spinlock_t lock;
 	enum NRC_PS_MODE mode;
 	enum NRC_PS_STATE state;
-	/* Legacy power management fields (moved from hdev <- nw) */
+	/* woken on every PS state and driver state change (nrc_hal_ps_hold_awake) */
+	wait_queue_head_t state_wq;
+	/* modem sleep on, and mac80211's dynamic_ps_timeout (ms) */
 	bool modem_enabled;
-	int timeout; // hw->conf.dynamic_ps_timeout
-	/*
-	 * Driver-managed dynamic PS flag (mirrors ieee80211 SUPPORTS_DYNAMIC_PS)
-	 * Set for every PS mode (NRC_PS_PER_MODE_DYN restricts it to deep-sleep
-	 * modes).
-	 * When set, driver uses its own timer for PS management instead of mac80211.
-	 */
-	bool supports_dynamic_ps;
+	int timeout;
 	/* SLEEPING state timeout detection */
 	unsigned long sleeping_start_jiffies;
 	/* State machine pending wake flag for atomic context */
@@ -160,6 +214,17 @@ typedef struct {
 	u64 last_sleep_timeout_ms; /* Last sleep timeout value */
 	enum NRC_PS_REASON last_sleep_reason;
 	enum NRC_PS_REASON last_wake_reason;
+
+	/* STA TWT session: SP-scheduled Non-TIM sleep, hal nrc-ps.c */
+	atomic_t hold_awake; /* commands keeping the device awake: no sleep */
+	bool twt_allowed; /* frontend: one associated STA VIF, no other VIF */
+	bool twt_session; /* FW reported an SP; ends on stop / missing SP */
+	bool twt_in_sp; /* between TWT_SERVICE and TWT_QUIET */
+	unsigned long twt_sp_start; /* jiffies: start of the current/last SP */
+	unsigned long twt_iv; /* jiffies: shortest SP spacing seen, 0 = none yet */
+	struct delayed_work twt_watch; /* ends the session if no SP comes */
+	struct delayed_work twt_sp_end; /* ends the SP if its TWT_QUIET is lost */
+	struct nrc_ps_twt_stats twt_stats;
 } nrc_ps_t;
 
 static inline const char *nrc_ps_event_str(enum NRC_PS_EVENT event)
@@ -229,10 +294,6 @@ static inline const char *nrc_ps_reason_str(enum NRC_PS_REASON reason)
 		return "TARGET_FW_READY";
 	case NRC_PS_REASON_TARGET_FAILED_ENTER_PS:
 		return "TARGET_FAILED_ENTER_PS";
-	case NRC_PS_REASON_TARGET_TWT_SERVICE:
-		return "TARGET_TWT_SERVICE";
-	case NRC_PS_REASON_TARGET_TWT_QUIET:
-		return "TARGET_TWT_QUIET";
 	case NRC_PS_REASON_DRV_TX_WAKEUP:
 		return "DRV_TX_WAKEUP";
 	case NRC_PS_REASON_DRV_RX_WAKEUP:
@@ -257,6 +318,8 @@ static inline const char *nrc_ps_reason_str(enum NRC_PS_REASON reason)
 		return "DRV_POST_INIT";
 	case NRC_PS_REASON_DRV_DYNAMIC_PS:
 		return "DRV_DYNAMIC_PS";
+	case NRC_PS_REASON_DRV_TX_MGMT:
+		return "DRV_TX_MGMT";
 	case NRC_PS_REASON_HAL_CALLBACK:
 		return "HAL_CALLBACK";
 	case NRC_PS_REASON_HAL_PS_DYNAMIC:
@@ -269,6 +332,10 @@ static inline const char *nrc_ps_reason_str(enum NRC_PS_REASON reason)
 		return "HAL_PS_RECONFIG";
 	case NRC_PS_REASON_HAL_SHUTDOWN:
 		return "HAL_SHUTDOWN";
+	case NRC_PS_REASON_HAL_TWT_NO_SP:
+		return "HAL_TWT_NO_SP";
+	case NRC_PS_REASON_HAL_TWT_STOP:
+		return "HAL_TWT_STOP";
 	case NRC_PS_REASON_USER_NETLINK_CMD:
 		return "USER_NETLINK_CMD";
 	case NRC_PS_REASON_USER_DEBUG_WAKE:
@@ -286,11 +353,13 @@ static inline const char *nrc_ps_reason_str(enum NRC_PS_REASON reason)
  * nrc_ps_get_state - Get current power save state (lockless)
  * @ps: Power save structure pointer
  *
- * Returns the current PS state using READ_ONCE() for a safe, lockless
- * snapshot. The state field is word-sized and naturally atomic on all
- * supported architectures.  Callers must not assume the value remains
- * stable after return; they should re-check inside the lock if they need
- * to act on an exact state.
+ * Reads the state with READ_ONCE() for a safe, lockless snapshot. The
+ * state field is word-sized and naturally atomic on all supported
+ * architectures. Callers must not assume the value remains stable after
+ * return; they should re-check inside the lock if they need to act on an
+ * exact state.
+ *
+ * Return: the current PS state, NRC_PS_STATE_WAKE when @ps is NULL.
  */
 static inline enum NRC_PS_STATE nrc_ps_get_state(nrc_ps_t *ps)
 {
@@ -300,32 +369,29 @@ static inline enum NRC_PS_STATE nrc_ps_get_state(nrc_ps_t *ps)
 }
 
 /**
- * nrc_ps_set_state - Set power save state (IRQ-safe)
+ * nrc_ps_write_state - Set the power save state and wake its waiters
  * @ps: Power save structure pointer
  * @state: New power save state
  *
- * Acquires ps->lock with spin_lock_irqsave() to be safe for call sites
- * that may run in softirq or process context.  Must NOT be called while
- * ps->lock is already held — use WRITE_ONCE(ps->state, ...) directly
- * inside the already-locked region instead.
+ * Callers hold ps->lock, except nrc_hif_alloc() before the state is shared
+ * and nrc_nw_stop() after the HAL is stopped.
  */
-static inline void nrc_ps_set_state(nrc_ps_t *ps, enum NRC_PS_STATE state)
+static inline void nrc_ps_write_state(nrc_ps_t *ps, enum NRC_PS_STATE state)
 {
-	unsigned long flags;
-
-	if (ps) {
-		spin_lock_irqsave(&ps->lock, flags);
-		ps->state = state;
-		if (state == NRC_PS_STATE_WAKE) {
-			/* from interrupt wake up, not gpio */
-			ps->mode = NRC_PS_NONE;
-		} else if (state == NRC_PS_STATE_SLEEPING) {
-			/* Record timestamp when entering SLEEPING state */
-			ps->sleeping_start_jiffies = jiffies;
-		}
-		spin_unlock_irqrestore(&ps->lock, flags);
-	}
+	WRITE_ONCE(ps->state, state);
+	wake_up_all(&ps->state_wq);
 }
+
+/*
+ * A wake from power save makes progress (wake line, 0xDC, FW download, 0xEC)
+ * at least this often: the core's wake watchdog falls back to SLEEP after it,
+ * and the SPI backend holds the system out of suspend for it on each wake
+ * notification.
+ */
+#define NRC_PS_WAKE_STEP_MS 5000
+
+/* FW waits up to 10 s for the AP's ACK of its PM1 null before it sleeps */
+#define NRC_PS_SLEEP_CONFIRM_MS 11000
 
 /**
  * nrc_ps_check_sleeping_timeout - Check if SLEEPING state timeout has occurred
@@ -351,7 +417,7 @@ static inline bool nrc_ps_check_sleeping_timeout(nrc_ps_t *ps,
 
 			if (elapsed_ms > timeout_ms) {
 				/* Timeout detected - force WAKE state */
-				ps->state = NRC_PS_STATE_WAKE;
+				nrc_ps_write_state(ps, NRC_PS_STATE_WAKE);
 				ps->mode = NRC_PS_NONE;
 				timeout_occurred = true;
 			}

@@ -6,6 +6,7 @@
 /* Linux kernel headers */
 #include <linux/kernel.h>
 #include <linux/ktime.h>
+#include <linux/version.h>
 #include <linux/bitfield.h>
 
 /* Linux networking headers */
@@ -26,14 +27,9 @@
 #include "nrc-hal-core-interface.h"
 #include "nrc-wim-wlan.h"
 
-static u64 twt_get_tsf(struct nrc *nw, struct ieee80211_vif *vif);
-
-#define DEBUG_TWT_TIME
-
 static int twt_param_check(u64 *sp, u32 *num, u64 *interval, u32 num_in_group)
 {
 	u64 n;
-	u32 rem;
 	int ret = 0;
 
 	if ((*sp != 0 && *num != 0 && *interval == 0)) {
@@ -42,7 +38,7 @@ static int twt_param_check(u64 *sp, u32 *num, u64 *interval, u32 num_in_group)
 		*num = div64_u64_rem(*interval, *sp, &n) * num_in_group;
 	} else if (*sp == 0 && *num != 0 && *interval != 0) {
 		n = *interval;
-		rem = do_div(n, *num / num_in_group);
+		do_div(n, *num / num_in_group);
 		*sp = n;
 	} else {
 		ret = -1;
@@ -92,39 +88,25 @@ static int cal_twt_interval(u64 i, u16 *m, u8 *e)
 	return ret;
 }
 
-//#define USE_TSF_FOR_NEXT_TWT
-/* can't get tsf , since this is rx routine, can't do wim process */
-
 #define OP_DELAY 1000 * 1000 /* 1 sec  (CPU + TX RX + WIM + etc) */
 
+/* Boottime, not TSF: reading the TSF takes a WIM request, not allowed in RX. */
 static inline u64 get_next_twt(struct nrc_twt_sched *s,
 			       struct twt_sched_entry *e)
 {
 	u64 twt;
-#ifdef USE_TSF_FOR_NEXT_TWT
-	u64 cur_tsf;
-#else
 	u64 cur_time, base_time;
-#endif
 	u64 base_tsf = s->start_tsf + s->interval * s->sched_count;
 
 	u64 offset = e->index * s->sp;
 	u64 interval = 0;
 
-#ifdef USE_TSF_FOR_NEXT_TWT
-	cur_tsf = twt_get_tsf(s->nw, s->vif);
-
-	if (cur_tsf + OP_DELAY > base_tsf + offset) {
-		interval = s->interval;
-	}
-#else
 	cur_time = ktime_to_us(ktime_get_boottime());
 	base_time = s->time;
 
 	if (cur_time + OP_DELAY > base_time + offset) {
 		interval = s->interval;
 	}
-#endif
 
 	twt = base_tsf + interval + offset;
 
@@ -185,35 +167,17 @@ found:
 	return e;
 }
 
-//#define TSF_ALIGN_TBTT
-static u64 twt_get_tsf(struct nrc *nw, struct ieee80211_vif *vif)
-{
-	u64 tsf;
-#ifdef TSF_ALIGH_TBTT
-	u64 remain;
-	u64 beacon_int = (u64)nw->beacon_int << 10;
-#endif
-
-	tsf = nrc_wim_wlan_get_tsf(vif);
-#ifdef TSF_ALIGH_TBTT
-	beacon_int = (u64)nw->beacon_int << 10;
-	tsf = (div64_u64_rem(tsf, beacon_int, &remain) + 1) * beacon_int;
-#endif
-
-	return tsf;
-}
-
 static void get_tsf_worker(struct work_struct *work)
 {
 	struct nrc_twt_sched *twt_sched =
 		container_of(work, struct nrc_twt_sched, get_tsf_work);
-	struct nrc *nw = twt_sched->nw;
 	u64 tsf;
 	u64 time;
 
 	mutex_lock(&twt_sched->mutex);
 
-	tsf = twt_get_tsf(nw, twt_sched->vif);
+	if (nrc_wim_wlan_get_tsf(twt_sched->vif, &tsf))
+		tsf = 0;
 	if (tsf == 0) { /* wim timeout with massive STAs */
 		tsf = twt_sched->tsf + twt_sched->interval;
 	}
@@ -252,7 +216,7 @@ static void get_tsf_worker(struct work_struct *work)
 	mutex_unlock(&twt_sched->mutex);
 }
 
-void get_time_str_from_usec(u64 usec, char *buf, size_t buf_len)
+void nrc_get_time_str_from_usec(u64 usec, char *buf, size_t buf_len)
 {
 	u64 days, hours, minutes, seconds, msecs, remainder;
 	int n = 0;
@@ -465,9 +429,9 @@ int nrc_twt_sched_entry_add(struct nrc *nw, struct nrc_sta *sta,
 	struct twt_sched_entry *e;
 	struct twt_flow_entry *fentry;
 
-	u16 mantissa = twt_sched->mantissa;
-	u8 exp = twt_sched->exponent;
-	u64 interval = twt_sched->interval;
+	u16 mantissa;
+	u8 exp;
+	u64 interval;
 	u64 flow_interval;
 	u64 multi, remain;
 	u64 bss_max_idle;
@@ -477,6 +441,9 @@ int nrc_twt_sched_entry_add(struct nrc *nw, struct nrc_sta *sta,
 	if (twt_sched == NULL) {
 		return -1;
 	}
+	mantissa = twt_sched->mantissa;
+	exp = twt_sched->exponent;
+	interval = twt_sched->interval;
 
 	/*
 	 * entry_lock (spinlock) is used here instead of mutex because this
@@ -611,7 +578,7 @@ struct nrc_twt_sched *nrc_twt_sched_init(struct nrc *nw, u64 sp, u32 num,
 		"Initializing TWT (Interval: %llu, Service Period: %llu, Service Number: %u Group Number: %u)\n",
 		interval, sp, num, num_in_group);
 
-	get_time_str_from_usec(interval, buf, sizeof(buf));
+	nrc_get_time_str_from_usec(interval, buf, sizeof(buf));
 	DBG_STATE("TWT Interval: %s", buf);
 
 	ret = cal_twt_interval(interval, &mantissa, &exponent);
@@ -624,7 +591,7 @@ struct nrc_twt_sched *nrc_twt_sched_init(struct nrc *nw, u64 sp, u32 num,
 	DBG_STATE("TWT Mantissa: %u, Exponent: %u", mantissa, exponent);
 
 	interval = (u64)(mantissa) << exponent;
-	get_time_str_from_usec(interval, buf, sizeof(buf));
+	nrc_get_time_str_from_usec(interval, buf, sizeof(buf));
 	DBG_STATE("TWT Real Interval: %llu, %s", interval, buf);
 
 	entries = (struct twt_sched_entry *)kzalloc(
@@ -664,8 +631,13 @@ struct nrc_twt_sched *nrc_twt_sched_init(struct nrc *nw, u64 sp, u32 num,
 
 	twt_sched->entries = entries;
 
+#if KERNEL_VERSION(6, 15, 0) <= LINUX_VERSION_CODE
+	hrtimer_setup(&twt_sched->timer, twt_sched_timer_handler,
+		      CLOCK_BOOTTIME, HRTIMER_MODE_REL);
+#else
 	hrtimer_init(&twt_sched->timer, CLOCK_BOOTTIME, HRTIMER_MODE_REL);
 	twt_sched->timer.function = twt_sched_timer_handler;
+#endif
 
 	twt_sched->get_tsf_wq = alloc_workqueue("get_tsf_wq", WQ_HIGHPRI, 0);
 	if (twt_sched->get_tsf_wq == NULL) {
@@ -746,7 +718,9 @@ int nrc_twt_sched_start(struct nrc *nw, struct ieee80211_vif *vif)
 		goto unlock;
 	}
 
-	twt_sched->start_tsf = twt_sched->tsf = twt_get_tsf(nw, vif);
+	if (nrc_wim_wlan_get_tsf(vif, &twt_sched->tsf))
+		twt_sched->tsf = 0;
+	twt_sched->start_tsf = twt_sched->tsf;
 	if (twt_sched->start_tsf == 0) {
 		ERR("Failed to get start TSF");
 		goto unlock;

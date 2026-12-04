@@ -26,8 +26,8 @@ enum NRC_DEBUG_LEVEL {
 	NRC_DBG_LEVEL_MAX
 };
 
-/* Default debug level: INFO in production, DBG when DEBUG is defined */
-#if defined(DEBUG)
+/* Default debug level: INFO in production, DBG with CONFIG_NRC7394_DEBUG */
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 #define DEFAULT_NRC_DBG_LEVEL NRC_DBG_LEVEL_DBG
 #else
 #define DEFAULT_NRC_DBG_LEVEL NRC_DBG_LEVEL_INFO
@@ -68,19 +68,6 @@ static const char *const nrc_debug_category_names[] = {
 	[NRC_DBG_AMPDU] = "Ampdu", [NRC_DBG_CREDIT] = "Credit",
 	[NRC_DBG_SLOT] = "Slot",   [NRC_DBG_BUS] = "Bus",
 };
-
-/* Debug print flags - can be overridden per module */
-#ifndef NRC_DBG_PRINT_FRAME_TX
-#define NRC_DBG_PRINT_FRAME_TX 0
-#endif
-
-#ifndef NRC_DBG_PRINT_FRAME_RX
-#define NRC_DBG_PRINT_FRAME_RX 0
-#endif
-
-#ifndef NRC_DBG_PRINT_ARP_FRAME
-#define NRC_DBG_PRINT_ARP_FRAME 0
-#endif
 
 /* Category token to bitmask converter helper */
 #define CAT(c) BIT(NRC_DBG_##c)
@@ -228,7 +215,8 @@ static const char *const nrc_debug_category_names[] = {
 #define MAC2STR(a) (a)[0], (a)[1], (a)[2], (a)[3], (a)[4], (a)[5]
 #define MACSTR "%02x:%02x:%02x:%02x:%02x:%02x"
 
-/* Per-layer debug state.
+/*
+ * Per-layer debug state.
  *
  * Each layer (nrc_spi, nrc_core, nrc_wlan, nrc-mcp) owns its own debug level,
  * category mask and reporting device, exposed as its "debug_level" and
@@ -236,17 +224,22 @@ static const char *const nrc_debug_category_names[] = {
  * per layer so that every layer can be linked into a single image
  * (CONFIG_NRC7394=y). Each layer's Makefile therefore sets NRC_DBG_PREFIX
  * (for example nrc_spi_), and all code refers to the state through the
- * prefix-independent names below.
+ * prefix-independent names below. The level and mask are the module's: when
+ * layers are linked into one module (assembly/layers.mk), NRC_DBG_MODULE
+ * names that module and its layers share them; the device stays the layer's.
  */
 #ifndef NRC_DBG_PREFIX
 #error "NRC_DBG_PREFIX must be defined by the layer's Makefile"
+#endif
+#ifndef NRC_DBG_MODULE
+#define NRC_DBG_MODULE		NRC_DBG_PREFIX
 #endif
 #define __NRC_DBG_CAT(a, b)	a##b
 #define _NRC_DBG_CAT(a, b)	__NRC_DBG_CAT(a, b)
 #define NRC_DBG_SYM(name)	_NRC_DBG_CAT(NRC_DBG_PREFIX, name)
 
-#define nrc_debug_level		NRC_DBG_SYM(debug_level)
-#define nrc_debug_mask		NRC_DBG_SYM(debug_mask)
+#define nrc_debug_level		_NRC_DBG_CAT(NRC_DBG_MODULE, debug_level)
+#define nrc_debug_mask		_NRC_DBG_CAT(NRC_DBG_MODULE, debug_mask)
 #define nrc_debug_dev		NRC_DBG_SYM(debug_dev)
 
 extern int nrc_debug_level;
@@ -291,169 +284,117 @@ static inline void nrc_set_debug_mask(unsigned long mask)
 	nrc_debug_mask = mask;
 }
 
-/* Warning function - shown based on level, no mask check */
-static inline void nrc_dbg_warn(const char *fmt, ...)
-{
-	va_list args;
-	int i;
-	static char buf[512] = {
-		0,
-	};
+/*
+ * Output helpers. The message goes to the device log through %pV (no shared
+ * buffer). Errors are not rate-limited; the other levels are.
+ */
 
-	/* WARN level messages: only check if level allows WARN */
+/* Warning function - shown based on level, no mask check */
+static inline __printf(1, 2)
+void nrc_dbg_warn(const char *fmt, ...)
+{
+	struct va_format vaf;
+	va_list args;
+
 	if (NRC_DBG_LEVEL_WARN > nrc_debug_level)
 		return;
 
-	/* No category mask check for warnings - they should be shown based on level only */
-
 	va_start(args, fmt);
-	if (fmt != NULL) {
-		i = vsnprintf(buf, sizeof(buf), fmt, args);
-	} else {
-		strcpy(buf, "Format string is NULL !!!");
-		i = strlen(buf);
-	}
-	va_end(args);
-
-	if (nrc_debug_dev == NULL)
-		pr_warn_ratelimited("%s\n", buf); /* Use pr_warn_ratelimited */
+	vaf.fmt = fmt;
+	vaf.va = &args;
+	if (nrc_debug_dev)
+		dev_warn_ratelimited(nrc_debug_dev, "%pV\n", &vaf);
 	else
-		dev_warn_ratelimited(nrc_debug_dev, "%s\n",
-				     buf); /* Use dev_warn_ratelimited */
+		pr_warn_ratelimited("%pV\n", &vaf);
+	va_end(args);
 }
 
 /* Info function - shown based on level, no mask check */
-static inline void nrc_dbg_info(const char *fmt, ...)
+static inline __printf(1, 2)
+void nrc_dbg_info(const char *fmt, ...)
 {
+	struct va_format vaf;
 	va_list args;
-	int i;
-	static char buf[512] = {
-		0,
-	};
 
-	/* INFO level messages: only check if level allows INFO */
 	if (NRC_DBG_LEVEL_INFO > nrc_debug_level)
 		return;
 
-	/* No category mask check for info - they should be shown based on level only */
-
 	va_start(args, fmt);
-	if (fmt != NULL) {
-		i = vsnprintf(buf, sizeof(buf), fmt, args);
-	} else {
-		strcpy(buf, "Format string is NULL !!!");
-		i = strlen(buf);
-	}
-	va_end(args);
-
-	if (nrc_debug_dev == NULL)
-		pr_info_ratelimited("%s\n", buf); /* Use pr_info_ratelimited */
+	vaf.fmt = fmt;
+	vaf.va = &args;
+	if (nrc_debug_dev)
+		dev_info_ratelimited(nrc_debug_dev, "%pV\n", &vaf);
 	else
-		dev_info_ratelimited(nrc_debug_dev, "%s\n",
-				     buf); /* Use dev_info_ratelimited */
+		pr_info_ratelimited("%pV\n", &vaf);
+	va_end(args);
 }
 
-/* Error function - always shown, no mask check (only level check) */
-static inline void nrc_dbg_err(const char *fmt, ...)
+/* Error function - always shown, not rate-limited */
+static inline __printf(1, 2)
+void nrc_dbg_err(const char *fmt, ...)
 {
+	struct va_format vaf;
 	va_list args;
-	int i;
-	static char buf[512] = {
-		0,
-	};
-
-	/* ERR level messages: only check if level allows ERR (should always pass) */
-	if (NRC_DBG_LEVEL_ERR > nrc_debug_level)
-		return;
-
-	/* No category mask check for errors - they should always be shown */
 
 	va_start(args, fmt);
-	if (fmt != NULL) {
-		i = vsnprintf(buf, sizeof(buf), fmt, args);
-	} else {
-		strcpy(buf, "Format string is NULL !!!");
-		i = strlen(buf);
-	}
-	va_end(args);
-
-	if (nrc_debug_dev == NULL)
-		pr_err_ratelimited("%s\n", buf); /* Use pr_err_ratelimited */
+	vaf.fmt = fmt;
+	vaf.va = &args;
+	if (nrc_debug_dev)
+		dev_err(nrc_debug_dev, "%pV\n", &vaf);
 	else
-		dev_err_ratelimited(nrc_debug_dev, "%s\n",
-				    buf); /* Use dev_err_ratelimited */
+		pr_err("%pV\n", &vaf);
+	va_end(args);
 }
 
 /* Main nrc_dbg_level function - with level and category filtering */
-static inline void nrc_dbg_level(enum NRC_DEBUG_LEVEL level,
-				 enum NRC_DEBUG_MASK mk, const char *fmt, ...)
+static inline __printf(3, 4)
+void nrc_dbg_level(enum NRC_DEBUG_LEVEL level, enum NRC_DEBUG_MASK mk,
+		   const char *fmt, ...)
 {
+	struct va_format vaf;
 	va_list args;
-	int i;
-	static char buf[512];
 
-	/* Check debug level and category mask using fast bitwise check */
-	if (unlikely(level > nrc_debug_level || !((BIT(mk)) & nrc_debug_mask)))
+	if (unlikely(level > nrc_debug_level || !(BIT(mk) & nrc_debug_mask)))
 		return;
 
 	va_start(args, fmt);
-	if (fmt != NULL) {
-		i = vsnprintf(buf, sizeof(buf), fmt, args);
-	} else {
-		strcpy(buf, "Format string is NULL !!!");
-		i = strlen(buf);
-	}
-	va_end(args);
-
-	if (nrc_debug_dev == NULL)
-		pr_info_ratelimited("%s\n", buf);
+	vaf.fmt = fmt;
+	vaf.va = &args;
+	if (nrc_debug_dev)
+		dev_info_ratelimited(nrc_debug_dev, "%pV\n", &vaf);
 	else
-		dev_info_ratelimited(nrc_debug_dev, "%s\n", buf);
+		pr_info_ratelimited("%pV\n", &vaf);
+	va_end(args);
 }
 
-/* Multi-mask debug function - allows multiple category masks */
-static inline void nrc_dbg_level_multi(enum NRC_DEBUG_LEVEL level,
-				       unsigned long masks, const char *fmt,
-				       ...)
+/* Multi-mask debug function - prefixes the names of all categories in masks */
+static inline __printf(3, 4)
+void nrc_dbg_level_multi(enum NRC_DEBUG_LEVEL level, unsigned long masks,
+			 const char *fmt, ...)
 {
+	struct va_format vaf;
 	va_list args;
+	char prefix[64] = "";
 	int i, pos = 0;
-	static char buf[512];
-	char prefix[64] = {0};
-	int count = 0;
 
-	/* 1. Fast mask check - remove the redundant loop */
 	if (unlikely(level > nrc_debug_level || !(masks & nrc_debug_mask)))
 		return;
 
-	/* 2. Build prefix from all masks in the combination - only when printing */
-	for (i = 0; i < ARRAY_SIZE(nrc_debug_category_names); i++) {
-		if (masks & BIT(i)) {
-			pos += snprintf(prefix + pos, sizeof(prefix) - pos,
-					"%s%s", count ? "/" : "",
-					nrc_debug_category_names[i]);
-			count++;
-		}
-	}
+	for (i = 0; i < ARRAY_SIZE(nrc_debug_category_names); i++)
+		if (masks & BIT(i))
+			pos += scnprintf(prefix + pos, sizeof(prefix) - pos,
+					 "%s%s", pos ? "/" : "",
+					 nrc_debug_category_names[i]);
 
-	/* Add trailing space */
-	if (count > 0)
-		snprintf(prefix + pos, sizeof(prefix) - pos, " ");
-
-	/* Format message with prefix */
 	va_start(args, fmt);
-	if (fmt != NULL) {
-		i = snprintf(buf, sizeof(buf), "%s", prefix);
-		vsnprintf(buf + i, sizeof(buf) - i, fmt, args);
-	} else {
-		strcpy(buf, "Format string is NULL !!!");
-	}
-	va_end(args);
-
-	if (nrc_debug_dev == NULL)
-		pr_info_ratelimited("%s\n", buf);
+	vaf.fmt = fmt;
+	vaf.va = &args;
+	if (nrc_debug_dev)
+		dev_info_ratelimited(nrc_debug_dev, "%s%s%pV\n", prefix,
+				     pos ? " " : "", &vaf);
 	else
-		dev_info_ratelimited(nrc_debug_dev, "%s\n", buf);
+		pr_info_ratelimited("%s%s%pV\n", prefix, pos ? " " : "", &vaf);
+	va_end(args);
 }
 
 /* Loopback debug */

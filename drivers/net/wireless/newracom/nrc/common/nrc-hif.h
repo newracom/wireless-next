@@ -37,15 +37,16 @@ struct nrc_recovery_wdt;
  * @xmit: Transmit frame
  * @wait_for_xmit: Wait for transmission completion
  * @reset_device: Reset the device
- * @test: Test interface functionality
  * @update: Update device status
  * @check_target: Check target status
- * @ps_status: Get power save status from target
+ * @check_sleep: Check whether the target is asleep
  * @gpio_alloc: Allocate GPIO resource
  * @gpio_free: Free GPIO resource
  * @gpio_set: Set GPIO value
  * @fw_is_boot: Check if target is in bootloader mode (waiting for download)
  * @fw_is_loaded: Check if firmware is loaded and running (SW_ID matches)
+ * @check_fw_lost: After a communication error, report NRC_BACKEND_EVT_FW_LOST
+ *                 if no FW is running on the chip
  * @fw_state: Read firmware hardware state from EIRQ status register
  */
 struct nrc_hif_ops {
@@ -65,6 +66,7 @@ struct nrc_hif_ops {
 	int (*check_sleep)(struct nrc_hif_device *dev);
 	bool (*fw_is_boot)(struct nrc_hif_device *dev);
 	bool (*fw_is_loaded)(struct nrc_hif_device *dev);
+	void (*check_fw_lost)(struct nrc_hif_device *dev);
 	enum NRC_FW_STATE (*fw_state)(struct nrc_hif_device *dev);
 	int (*gpio_alloc)(struct nrc_hif_device *dev, int gpio_num,
 			  const char *label);
@@ -73,6 +75,7 @@ struct nrc_hif_ops {
 };
 
 /**
+ * struct tx_credit - TX credit state per AC
  * @front: Host-side frame transmission counter per AC
  * @rear: Target-side frame completion counter per AC
  * @credit_max: Maximum credit limit per AC based on chip ID
@@ -113,11 +116,15 @@ typedef struct nrc_slot_info {
  * @info: Firmware information
  * @state: Firmware state (loading, active, etc.)
  * @started: WIM_CMD_START completed successfully (cleared on WIM_CMD_STOP)
- * @loaded: Firmware loaded flag (for module reload detection)
+ * @loaded: Host knows FW is on the chip. Set when nrc_fw_load() succeeds in
+ *          nrc_nw_start(), when a RAM download is verified and when the FW
+ *          reports ready after its WDT reset. Cleared when the host resets
+ *          the chip (nrc_nw_stop(), failed nrc_nw_start()) or the backend
+ *          reports NRC_BACKEND_EVT_FW_LOST. nrc_hal_fw_init() preserves it.
+ *          While clear, TX and WIM do not talk to the chip.
  * @tx: Firmware TX counter
  * @rx: Firmware RX counter
  * @use_ext_lna: External LNA usage flag
- * @recovery_wdt: Firmware recovery watchdog
  */
 typedef struct nrc_fw {
 	struct firmware *fw;
@@ -131,50 +138,7 @@ typedef struct nrc_fw {
 	atomic_t rx;
 
 	bool use_ext_lna;
-	struct nrc_recovery_wdt *recovery_wdt;
 } nrc_fw_t;
-
-/**
- * struct nrc_hif_device - Host interface device structure
- * @dev: Device pointer
- * @nw: Network device pointer
- * @hif_ops: Host interface operations
- * @started: HIF start state flag
- * @suspended: HIF suspend state flag
- * @priv: Private data pointer
- * @queue: SKB queues (frame, wim)
- * @queue_pending: Pending queue counter
- * @work: Main work structure
- * @ps_work: Power save work structure
- * @restart_work: Restart work structure
- * @workqueue: Main workqueue
- * @event_workqueue: Event workqueue
- * @ps_wq: Power save workqueue
- * @restart_workqueue: Restart workqueue
- * @wake_work: Wake work structure
- * @wake_recover_work: Wake recovery work structure
- * @ps_time: Power save timestamp (if CONFIG_DELAY_WAKE_TARGET)
- * @wake_done: Wake completion
- * @sleep_done: Sleep completion (if TEST_BLOCK_TX)
- * @params: Shared module parameters structure
- * @debug: Shared debug structure
- * @drv_state: Driver state management (atomic_t, enum NRC_DRV_STATE values)
- * @wim_seqno: WIM sequence number
- * @chip_id: Hardware chip ID
- * @has_macaddr: MAC address availability per VIF
- * @mac_addr: MAC addresses per VIF
- * @credit: TX credit queue management
- * @hw_queues: Number of supported hardware queues
- * @slot: HIF slot management (TX/RX slots)
- * @max_slot_num: Maximum number of slots
- * @wowlan_pattern_num: Number of supported WoWLAN patterns
- * @wowlan_enabled: WoWLAN enable state
- * @ampdu_supported: AMPDU support flag
- * @ps: Power save management structure
- * @fw: Firmware management structure
- * @wim_resp: WIM response structure (each includes its own lock)
- * @cap: Device capabilities
- */
 
 /* SKB Statistics Structure - RX/TX separated */
 struct nrc_skb_stats {
@@ -203,11 +167,83 @@ struct nrc_skb_stats {
 	atomic_t tx_queued_by_type[HIF_TYPE_MAX];
 };
 
+/* HIF traffic the driver dropped, failed on or had to reclassify. Always
+ * counted (unlike skb_stats), shown in debugfs nrc/<dev>/core/hif_stats.
+ */
+struct nrc_hif_stats {
+	atomic_t rx_hdr_err; /* backend: RX header from the device invalid */
+	atomic_t rx_len_err; /* core: RX length does not match the frame */
+	atomic_t tx_drop;    /* core: TX frame of an unsupported type */
+	atomic_t spi_err;    /* backend: SPI transfer failed or not ACKed */
+	atomic_t rx_sig_subtype; /* core: RX subtype byte held PHY SIG bits, sent to WLAN */
+};
+
+/* Count a HIF error in hdev->stats.<_cnt> and log it rate-limited: these
+ * fire per frame or per transfer, so an unthrottled log could flood.
+ */
+#define NRC_HIF_STAT_ERR(_hdev, _cnt, fmt, ...)                          \
+	do {                                                             \
+		atomic_inc(&(_hdev)->stats._cnt);                        \
+		dev_err_ratelimited((_hdev)->dev, fmt "\n",              \
+				    ##__VA_ARGS__);                      \
+	} while (0)
+
 /* Forward declaration for Board Data structure (defined in hal/nrc_core/nrc-bd.h) */
 struct BDF;
 
+/**
+ * struct nrc_hif_device - Host interface device structure
+ * @dev: Device pointer
+ * @nw: Network device pointer
+ * @hif_ops: Host interface operations
+ * @started: HIF start state flag
+ * @priv: Private data pointer
+ * @frontend_count: Number of active frontends
+ * @queue: WLAN TX SKB queues (0: frame, 1: wim)
+ * @queue_pending: Pending WLAN TX queue counter
+ * @wim_waiting: Synchronous WIM requests awaiting a response
+ * @work: WLAN TX work
+ * @workqueue: WLAN TX workqueue
+ * @mcp_queue: MCP TX SKB queues (0: frame, 1: wim)
+ * @mcp_queue_pending: Pending MCP TX queue counter
+ * @mcp_work: MCP TX work
+ * @mcp_workqueue: MCP TX workqueue
+ * @mcp_active: MCP is actively transmitting (for priority control)
+ * @event_workqueue: Event workqueue
+ * @ps_time: Power save timestamp
+ * @wake_done: Wake completion
+ * @keep_alive: Completed by the debugfs fw_ping answer
+ * @params: Shared module parameters structure
+ * @debug: Shared debug structure
+ * @drv_state: Driver state management (atomic_t, enum NRC_DRV_STATE values)
+ * @wim_seqno: WIM sequence number
+ * @chip_id: Hardware chip ID
+ * @has_macaddr: MAC address availability per VIF
+ * @mac_addr: MAC addresses per VIF
+ * @credit: TX credit queue management
+ * @hw_queues: Number of supported hardware queues
+ * @slot: HIF slot management (0: TX_SLOT, 1: RX_SLOT)
+ * @max_slot_num: Maximum number of slots
+ * @wowlan_pattern_num: Number of supported WoWLAN patterns
+ * @wowlan_enabled: WoWLAN enable state
+ * @ampdu_supported: AMPDU support flag
+ * @wakeup_gpio_allocated: The wakeup GPIO is currently allocated
+ * @ps: Power save management structure
+ * @fw: Firmware management structure
+ * @wim_resp: WIM response structure (each includes its own lock)
+ * @cap: Device capabilities
+ * @skb_debug_enabled: SKB tracking enabled (runtime control via debugfs)
+ * @skb_stats: SKB allocation statistics
+ * @stats: HIF drop and error counters (debugfs nrc/<dev>/core/hif_stats)
+ * @recovery: Software recovery engine (opaque, managed by HAL)
+ * @recovery_wdt: FW watchdog (opaque, managed by HAL). Kept out of @fw, which
+ *                nrc_hal_fw_cleanup() clears on every stop: it lives until
+ *                HAL removal.
+ * @fe_attached: Frontends attached to this device (bit per frontend type)
+ */
 struct nrc_hif_device {
 	struct device *dev;
+	struct dentry *debugfs; /* nrc/<dev>/, owned by the backend */
 	struct nrc *nw;
 	struct nrc_hif_ops *hif_ops;
 	bool started;
@@ -217,6 +253,7 @@ struct nrc_hif_device {
 	/* WLAN frontend TX path */
 	struct sk_buff_head queue[2]; /* 0: frame, 1: wim */
 	atomic_t queue_pending;
+	atomic_t wim_waiting;		/* sync WIM requests awaiting a response */
 	struct work_struct work; /* WLAN TX work */
 	struct workqueue_struct *workqueue; /* WLAN TX workqueue */
 
@@ -229,13 +266,9 @@ struct nrc_hif_device {
 
 	/* Common workqueues and PS state machine */
 	struct workqueue_struct *event_workqueue;
-#ifdef CONFIG_DELAY_WAKE_TARGET
 	ktime_t ps_time;
-#endif
 	struct completion wake_done;
-#ifdef TEST_BLOCK_TX
-	struct completion sleep_done;
-#endif
+	struct completion keep_alive;	/* debugfs fw_ping answer */
 	struct nrc_params *params; /* Shared module parameters */
 	struct nrc_debug *debug; /* Shared debug structure */
 	atomic_t drv_state; /* Driver state management (atomic) */
@@ -259,26 +292,31 @@ struct nrc_hif_device {
 	struct wim_response *wim_resp;
 	struct nrc_capabilities cap;
 
-	/* Board Data (HAL managed) */
+	/* Board data image kept by nrc_check_bd, freed by nrc_bd_free */
 	struct BDF *bd;
+	int bd_size;
 
 	/* SKB Debug control and statistics */
 	bool skb_debug_enabled; /* Runtime control via debugfs */
 	struct nrc_skb_stats skb_stats;
+	struct nrc_hif_stats stats;
 
-#ifdef CONFIG_SUPPORT_RECOVERY
 	/* Software recovery engine (opaque, managed by HAL) */
 	struct nrc_recovery *recovery;
+	struct nrc_recovery_wdt *recovery_wdt;
 
-	/* Restart mutual exclusion (rmmod vs recovery restart) */
-	struct mutex restart_mtx;
-	bool restarting;
-	struct completion restart_done;
-#endif
+	unsigned long fe_attached; /* under the HAL's frontend lock */
 };
 
 #define NRC_HIF_DRV_STATE(dev) atomic_read(&(dev)->drv_state)
-#define NRC_HIF_SET_DRV_STATE(dev, val) atomic_set(&(dev)->drv_state, (val))
+/* also wakes nrc_hal_ps_hold_awake(), which waits for the driver to run */
+static inline void nrc_hif_set_drv_state(struct nrc_hif_device *hdev, int val)
+{
+	atomic_set(&hdev->drv_state, val);
+	wake_up_all(&hdev->ps.state_wq);
+}
+
+#define NRC_HIF_SET_DRV_STATE(dev, val) nrc_hif_set_drv_state(dev, val)
 
 /* Driver State Check Macros (atomic operations) */
 #define NRC_DRV_IS_RUNNING(dev) \
@@ -318,18 +356,6 @@ struct nrc_hif_device {
 #define NRC_PS_IS_DEEPSLEEP(dev) \
 	(NRC_PARAM_POWER_SAVE(dev) == NRC_PS_DEEPSLEEP_TIM || \
 	 NRC_PARAM_POWER_SAVE(dev) == NRC_PS_DEEPSLEEP_NONTIM)
-
-#define NRC_WIM_RESP_LOCK(hdev, cmd)                               \
-	do {                                                       \
-		if (!in_atomic())                                  \
-			mutex_lock(&(hdev)->wim_resp[(cmd)].lock); \
-	} while (0)
-
-#define NRC_WIM_RESP_UNLOCK(hdev, cmd)                               \
-	do {                                                         \
-		if (!in_atomic())                                    \
-			mutex_unlock(&(hdev)->wim_resp[(cmd)].lock); \
-	} while (0)
 
 /**
  * struct nrc_hif_rx_info - RX additional information
@@ -382,6 +408,15 @@ struct hif {
 	u8 payload[0];
 } __packed;
 
+/* HIF header checksum carried in @flags: the XOR of the type byte and the
+ * two length bytes. The firmware validates an MCP frame's header against
+ * this (hal_cspi.c, INCLUDE_MCP_HIF_CHECKSUM); the HAL's hif.h keeps an
+ * identical definition for the TX path, so this one is guarded. */
+#ifndef HIF_HEADER_CALC_CHECKSUM
+#define HIF_HEADER_CALC_CHECKSUM(type, length) \
+	((uint8_t)((type) ^ ((length) & 0xFF) ^ (((length) >> 8) & 0xFF)))
+#endif
+
 /* Credit lock macros - Protect credit.front[] and credit.rear[] concurrent access */
 #define CREDIT_LOCK(hdev, flags) spin_lock_irqsave(&(hdev)->credit.lock, flags)
 
@@ -398,6 +433,8 @@ struct hif {
 
 #define NRC_MCP_WIM_QUEUE_LEN(hdev) skb_queue_len(&(hdev)->mcp_queue[1])
 #define NRC_MCP_FRAME_QUEUE_LEN(hdev) skb_queue_len(&(hdev)->mcp_queue[0])
+/* Bound on queued MCP frames (~4 MB at NRC_HIF_MAX_FRAME_LEN) */
+#define NRC_MCP_FRAME_QUEUE_MAX 1024
 #define NRC_MCP_QUEUE_LEN(hdev, type) skb_queue_len(&(hdev)->mcp_queue[type])
 #define NRC_MCP_QUEUE_HAS_DATA(hdev)                  \
 	(skb_queue_len(&(hdev)->mcp_queue[0]) != 0 || \
@@ -413,7 +450,6 @@ struct hif {
 #define NRC_PARAM_BD_NAME(hdev) ((hdev)->params->bd_name)
 #define NRC_PARAM_FLASH_FW(hdev) ((hdev)->params->flash_fw)
 #define NRC_PARAM_IDLE_MODE(hdev) ((hdev)->params->idle_mode)
-#define NRC_PARAM_FW_UPDATE_NAME(hdev) ((hdev)->params->fw_update_name)
 
 /* HIF TX Status codes */
 #define HIF_TX_COMPLETE 0
@@ -571,9 +607,15 @@ struct hif {
 		(void)(skb);                                                  \
 	} while (0)
 
-#define NRC_SKB_TRACK_WIM_FREE(hdev, skb, wim_cmd, wim_event, is_rx_path, \
-			       count_only)                                \
-	NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_WIM, is_rx_path, count_only)
+/* wim_cmd and wim_event identify the WIM at the call site; not tracked */
+#define NRC_SKB_TRACK_WIM_FREE(hdev, skb, wim_cmd, wim_event, is_rx_path,    \
+			       count_only)                                   \
+	do {                                                                 \
+		(void)(wim_cmd);                                             \
+		(void)(wim_event);                                           \
+		NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_WIM, is_rx_path,      \
+				   count_only);                              \
+	} while (0)
 
 /**
  * nrc_mac_is_s1g - Check if device supports S1G mode
@@ -583,11 +625,7 @@ struct hif {
  */
 static inline bool nrc_mac_is_s1g(struct nrc_hif_device *hdev)
 {
-#ifdef CONFIG_S1G_CHANNEL
-	return true;
-#else
 	return (hdev->fw.info.version != WIM_SYSTEM_VER_11N);
-#endif
 }
 
 /**
@@ -699,8 +737,8 @@ static inline const char *nrc_hif_subtype_str(u8 type, u8 subtype)
 	}
 }
 
-/* HIF Header Validation Macro - DEBUG mode only */
-#if defined(DEBUG)
+/* HIF Header Validation Macro - CONFIG_NRC7394_DEBUG only */
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 #define VALIDATE_HIF_HEADER(skb, location)                                    \
 	do {                                                                  \
 		struct hif *__hdr;                                            \

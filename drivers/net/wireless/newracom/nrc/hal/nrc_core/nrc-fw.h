@@ -56,7 +56,7 @@ struct nrc_fw_priv {
 struct nrc_fw_priv *nrc_fw_alloc(void);
 void nrc_fw_cleanup(struct nrc_fw_priv *priv);
 
-/**
+/*
  * FW Loading Operations
  *
  * nrc_fw_load() - Initial firmware load (driver initialization)
@@ -82,5 +82,16 @@ int nrc_fw_fusing(struct nrc_hif_device *hdev);
 
 /* FW runtime operations */
 int nrc_fw_start(struct nrc_hif_device *hdev);
+
+/*
+ * Band selection GPIO, passed to the FW at start: a target GPIO (0..31) the
+ * FW drives by channel frequency for an external filter or switch on the
+ * board. Set the board's GPIO and level and rebuild; NRC_BAND_SEL_GPIO_NONE
+ * leaves it off. NRC_BAND_SEL_GPIO_POLARITY is the level the FW drives in
+ * its selected band, the opposite level otherwise.
+ */
+#define NRC_BAND_SEL_GPIO_NONE U8_MAX
+#define NRC_BAND_SEL_GPIO_NUM NRC_BAND_SEL_GPIO_NONE
+#define NRC_BAND_SEL_GPIO_POLARITY 0
 
 #endif

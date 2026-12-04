@@ -6,6 +6,9 @@
 #ifndef __NRC_APF_H__
 #define __NRC_APF_H__
 
+/* Largest APF program a caller may write or read, netlink and debugfs alike */
+#define MAX_APF_LEN 2048
+
 
 int nrc_apf_get_enable (struct nrc *nw, int *enable);
 int nrc_apf_set_enable (struct nrc *nw, int enable);

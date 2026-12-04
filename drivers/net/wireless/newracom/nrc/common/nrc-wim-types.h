@@ -25,7 +25,7 @@
 #define WIM_HEAD_SIZE (sizeof(struct hif_hdr) + sizeof(struct wim_hdr))
 #define WIM_MAX_DATA_SIZE (512)
 #define WIM_MAX_TLV_SIZE (2048)
-#define WIM_MAX_SIZE (WIM_HEAD_SIZE + WIM_MAX_DATA_SIZE + WIM_MAX_TLV_SIZE)
+#define WIM_MAX_SIZE (WIM_HEAD_SIZE + WIM_MAX_DATA_SIZE + WIM_MAX_TLV_SIZE + 22)
 #define WIM_MAX_TLV_SCAN_IE (512)
 
 #ifndef __packed
@@ -148,6 +148,11 @@ enum WIM_EVENT_ID {
 	WIM_EVENT_MCP_SCHEDULE_REPORT,
 	WIM_EVENT_MCP_IMMEDIATE_REPORT,
 	WIM_EVENT_REQ_DEAUTH_BY_FORCE,
+	WIM_EVENT_MCP_SLOT_PRESENCE,
+	WIM_EVENT_MCP_CHANNEL_CHANGED,
+	WIM_EVENT_DCS_SWITCH_REQ,	/* hm chmgr: 20 */
+	WIM_EVENT_CHMGR_RELAY,
+	WIM_EVENT_RF_CAL_STATUS,
 	WIM_EVENT_MAX,
 };
 
@@ -248,6 +253,10 @@ enum WIM_TLV_ID {
 	WIM_TLV_APF_GET_FILTER,
 	WIM_TLV_SCHED_SCAN_PARAM,
 	WIM_TLV_FW_GET_INFO,
+	WIM_TLV_EU_EN300_220,	/* hm: 95 */
+	WIM_TLV_DCS_CHANNEL,
+	WIM_TLV_STA_TXPWR,
+	WIM_TLV_RF_CAL_STATUS,
 	WIM_TLV_MAX,
 };
 
@@ -260,9 +269,7 @@ enum WIM_STA_TYPE {
 	WIM_STA_TYPE_P2P_DEVICE,
 	WIM_STA_TYPE_MONITOR,
 	WIM_STA_TYPE_MESH_POINT,
-#if defined(CONFIG_SUPPORT_IBSS) || defined(INCLUDE_IBSS)
 	WIM_STA_TYPE_IBSS,
-#endif
 };
 
 enum WIM_S1G_STA_TYPE {
@@ -494,7 +501,7 @@ struct s1g_channel_table {
 	uint8_t s1g_freq_index; // s1g channel index
 	uint8_t chan_spacing; // bandwidth
 	uint8_t cca_level_type;
-	uint8_t global_oper_class;
+	uint8_t oper_class;
 	int8_t offset; // for 1MHz bandwidth alignment
 	int8_t primary_loc; // for 1MHz bandwidth alignment
 };
@@ -526,9 +533,6 @@ struct nrc_tlv {
 		struct wim_tim_param *tim_param;
 		struct wim_sleep_duration_param *sleep_duration_param;
 		struct wim_pm_param *pm_param;
-#if defined(CONFIG_S1G_CHANNEL)
-		struct s1g_channel_table *s1g_chan_param;
-#endif /* defined(CONFIG_S1G_CHANNEL) */
 		struct wim_bd_param *bd_param;
 		uint8_t *bytes_param;
 		bool *bool_param;
@@ -587,6 +591,13 @@ struct wim_bd_param {
 	uint8_t value[WIM_MAX_BD_DATA_LEN];
 } __packed;
 
+/* WIM_EVENT_RF_CAL_STATUS (WIM_TLV_RF_CAL_STATUS): result of the RF calibration page selection */
+struct wim_rf_cal_status_param {
+	uint8_t selected;	/* 1: a usable page is loaded, 0: none (TX gain forced to 0, no RF output) */
+	uint8_t id;		/* channel set ID of the selection target */
+	char country_code[2];	/* country code of the selection target */
+} __packed;
+
 #define WIM_MAX_SCAN_SSID (5)
 #define WIM_MAX_SCAN_BSSID (2)
 #define WIM_MAX_SCAN_CHANNEL (70)
@@ -625,6 +636,7 @@ enum wim_system_cap {
 	WIM_SYSTEM_CAP_CHANNEL_5G = BIT(4),
 	WIM_SYSTEM_CAP_MULTI_VIF = BIT(5),
 	WIM_SYSTEM_CAP_HYBRIDSEC = BIT(6), //PTK:HW, GTK:SW
+	WIM_SYSTEM_CAP_STA_TXPWR = BIT(7), //per-STA TX power cap
 };
 
 struct wim_vif_cap_param {
@@ -726,6 +738,9 @@ struct wim_sleep_duration_param {
 } __packed;
 WIM_DECLARE(wim_sleep_duration);
 
+/* This must be matched with retention size in nrc_ps_api.h */
+#define WOWLAN_PATTER_SIZE 48
+
 /**
  * struct wowlan_pattern - packet pattern
  * @offset: packet offset (in bytes)
@@ -735,10 +750,6 @@ WIM_DECLARE(wim_sleep_duration);
  *  one bit per byte, in same format as nl80211
  * @pattern: bytes to match where bitmask is 1
  */
-
-/* This must be matched with retention size in nrc_ps_api.h */
-#define WOWLAN_PATTER_SIZE 48
-
 struct wowlan_pattern {
 	uint16_t offset : 6;
 	uint16_t mask_len : 4;
@@ -790,6 +801,9 @@ struct wim_drv_info_param {
 	uint8_t auth_control_ti_max;
 	uint8_t band_sel_gpio_num;
 	bool band_sel_gpio_polarity;
+	int8_t loc_1m_prim_ch;
+	int8_t bw_4m_2m_prim_loc;	/* -1: off */
+	bool tx_power_control;
 } __packed;
 WIM_DECLARE(wim_drv_info);
 
@@ -874,6 +888,13 @@ enum wim_cipher_type {
 #define WIM_KEY_FLAG_PAIRWISE BIT(0)
 #define WIM_KEY_FLAG_GROUP BIT(1)
 #define WIM_KEY_FLAG_IGROUP BIT(2)
+/*
+ * The host owns the TX PN of this key: it gives each MPDU WIM_HOST_PN_STRIDE
+ * PNs and writes the first in the CCMP header. The target keeps that PN and
+ * gives fragment n of the MPDU PN + n, so the PN survives a target restart.
+ */
+#define WIM_KEY_FLAG_HOST_PN BIT(3)
+#define WIM_HOST_PN_STRIDE 8
 
 struct wim_key_param {
 	uint8_t cipher_type;
@@ -902,6 +923,12 @@ struct wim_sta_param {
 	uint8_t sleep; /*0: awake, 1: sleep*/
 	uint16_t aid;
 	uint32_t flags;
+};
+
+struct wim_sta_txpwr_param {
+	uint8_t addr[6];
+	uint8_t txpwr;	/* dBm, 0: no limit */
+	uint8_t reserved;
 };
 
 #define INFO_ELEMENT_MAX_LENGTH 255
@@ -1004,6 +1031,78 @@ struct wim_tlv {
 	u16 l;
 	u8 v[0];
 } __packed;
+
+/*
+ * nrc_wim_tlv_get - copy one received TLV's value into a fixed destination
+ * @tlv: TLV inside a received buffer
+ * @end: first byte past that buffer
+ * @type: expected TLV type
+ * @dst: destination
+ * @dst_len: size of @dst
+ *
+ * The firmware sets tlv->l, so it is checked before it is used: the TLV
+ * header and value must lie inside the buffer and the value must fit @dst.
+ * Returns true after copying tlv->l bytes; otherwise copies nothing and
+ * returns false (an oversize or truncated TLV is dropped, not clamped).
+ */
+static inline bool nrc_wim_tlv_get(const struct wim_tlv *tlv, const void *end,
+				   u16 type, void *dst, size_t dst_len)
+{
+	const u8 *p = (const u8 *)tlv;
+	const u8 *e = (const u8 *)end;
+	size_t room;
+
+	// The header must be inside the buffer before t or l is read
+	if (p > e || (size_t)(e - p) < sizeof(*tlv))
+		return false;
+	room = (size_t)(e - p) - sizeof(*tlv);
+
+	// Type, then the length against both the buffer and the destination
+	if (tlv->t != type || tlv->l > room || tlv->l > dst_len)
+		return false;
+
+	memcpy(dst, tlv->v, tlv->l);
+	return true;
+}
+
+/*
+ * Count and report one rejected TLV: the expected type, the destination size
+ * and the bytes left from the TLV header (including that header)
+ */
+#define nrc_wim_tlv_reject(cnt, tlv, end, type, dst_len) do {		\
+	atomic_inc(cnt);						\
+	pr_warn_ratelimited("nrc: WIM TLV %u rejected (dst %zu, room incl hdr %td)\n", \
+			    (unsigned int)(type), (size_t)(dst_len),	\
+			    (const u8 *)(end) - (const u8 *)(tlv));	\
+} while (0)
+
+/*
+ * nrc_wim_tlv_get_exact - nrc_wim_tlv_get() for a fixed-size value
+ *
+ * A fixed-size field (TSF, a flag, a version, a return code, the FW info
+ * record) is only valid when the firmware sent all of it, so tlv->l must
+ * equal @dst_len; a shorter value is rejected rather than left partially
+ * filled. Variable-length values keep nrc_wim_tlv_get() (tlv->l <= @dst_len).
+ */
+static inline bool nrc_wim_tlv_get_exact(const struct wim_tlv *tlv,
+					 const void *end, u16 type, void *dst,
+					 size_t dst_len)
+{
+	const u8 *p = (const u8 *)tlv;
+	const u8 *e = (const u8 *)end;
+
+	// tlv->l is read only once the header is known to be inside the buffer
+	if (p > e || (size_t)(e - p) < sizeof(*tlv) || tlv->l != dst_len)
+		return false;
+	return nrc_wim_tlv_get(tlv, end, type, dst, dst_len);
+}
+
+/* nrc_wim_tlv_get_exact() that also counts and logs a rejected TLV in @cnt */
+#define nrc_wim_tlv_get_exact_cnt(cnt, tlv, end, type, dst, dst_len) ({	\
+	bool __ok = nrc_wim_tlv_get_exact(tlv, end, type, dst, dst_len);	\
+	if (!__ok)							\
+		nrc_wim_tlv_reject(cnt, tlv, end, type, dst_len);	\
+	__ok; })
 
 /* wim_credit_report is already defined by WIM_DECLARE macro above */
 

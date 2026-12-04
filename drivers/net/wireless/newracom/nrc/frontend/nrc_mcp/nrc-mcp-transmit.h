@@ -13,7 +13,7 @@
 #include "nrc-wim-types.h"
 
 /* Utility functions */
-const char *channel_id_to_str(int channel);
+const char *nrc_mcp_channel_id_to_str(int channel);
 
 /* WIM-based transmission */
 /**
@@ -33,7 +33,8 @@ const char *channel_id_to_str(int channel);
  * sending appropriate messages back to userspace via the response channel.
  *
  * Return: 0 on success (response received and forwarded), -ETIMEDOUT on timeout,
- *         -ENOMEM on allocation failure
+ *         -ENOMEM on allocation failure, -EMSGSIZE when the request is longer
+ *         than the firmware takes (neither of the last two left the host)
  */
 int nrc_mcp_process_wim_request_wait(int request_id, int resp_id, int cmd,
 				     struct wim_tlv *tlv);

@@ -10,13 +10,13 @@
 
 #define OUI_IEEE_REGISTRATION_AUTHORITY 0xFCFFAA
 
-/**
+/*
  * iw vendor command can be worked and accepted which includes the same
  * OUI with this 'VENDOR_OUI'
  */
 #define VENDOR_OUI (OUI_IEEE_REGISTRATION_AUTHORITY)
 
-/**
+/*
  * A subcmd to remove the vendor specific IE which was injected before.
  * ex>$sudo iw dev wlan0 vendor send 0xfcffaa 0xde 0x2
  *   => this cmd will remove the injected vendor specific IE
@@ -26,14 +26,14 @@
 
 #define NRC_SUBCMD_TWT_VENDOR_IE 0xDF
 
-/**
+/*
  * GPIO pin number on the host device(ex. Raspberry Pi).
  * This is used to wake up the target in deep-sleep.
  * [direction]: OUTPUT
  */
 #define HOST_GPIO_FOR_TARGET_WAKEUP (20)
 
-/**
+/*
  * GPIO pin number on the target device.
  * This is used to designate the GPIO pin on target
  * which will read signal from RPI_GPIO_FOR_RS for waking up target.
@@ -41,14 +41,14 @@
  */
 #define TARGET_GPIO_FOR_WAKEUP (11) //NRC7292 EVB
 
-/**
+/*
  * GPIO wakeup polarity.
  * This is used to wakeup polarity active high or low.
  * [direction]: INPUT
  */
 #define TARGET_WAKEUP_ACTIVE_HIGH (1) //NRC7292 EVB
 
-/**
+/*
  * GPIO pin number on the target device.
  * This is used to designate the GPIO pin on target
  * which will raise signal to wake up host system.
@@ -56,7 +56,7 @@
  */
 #define TARGET_GPIO_FOR_WAKEUP_HOST (10)
 
-/**
+/*
  * GPIO configuration during deep sleep operation.
  * Each direction(input:0, output:1), out(low:0, high:1)
  * and pull-up(floating:0, pull-up:1) can be configured with
@@ -109,12 +109,6 @@ enum nrc_vendor_attributes {
 	NRC_VENDOR_ATTR_DATA = 0,
 	NUM_VENDOR_ATTR,
 	MAX_VENDOR_ATTR = NUM_VENDOR_ATTR - 1
-};
-
-struct remotecmd_params {
-	struct wiphy *wiphy;
-	struct wireless_dev *wdev;
-	uint8_t subcmd;
 };
 
 #endif /* _NRC_VENDOR_H_ */

@@ -42,16 +42,14 @@
 #include "nrc-vendor.h"
 #include "nrc-wlan-hal-init.h"
 #include "nrc-hal-core-interface.h"
-#ifdef CONFIG_S1G_CHANNEL
-#include "nrc-s1g.h"
-#endif
 #include "nrc-ps.h"
 #include "nrc-pm.h"
+#include "nrc-trx-stats.h"
+#include "nrc-wlan-ext.h"
 
 /* Forward declarations for TX/RX handlers (local to this file) */
 static int tx_h_debug_state(struct nrc_trx_data *tx);
 static int tx_h_wfa_halow_filter(struct nrc_trx_data *tx);
-static int tx_h_frame_filter(struct nrc_trx_data *tx);
 static int tx_h_managed_p2p_intf_addr(struct nrc_trx_data *tx);
 static int tx_h_put_iv(struct nrc_trx_data *tx);
 static int tx_h_put_qos_control(struct nrc_trx_data *tx);
@@ -64,18 +62,45 @@ static int rx_h_action(struct nrc_trx_data *rx);
 static int rx_h_twt_assoc(struct nrc_trx_data *rx);
 static int rx_h_twt_monitor(struct nrc_trx_data *rx);
 
-#if NRC_DBG_PRINT_FRAME_TX
-static int tx_h_debug_print(struct nrc_trx_data *tx);
-#endif
-#if NRC_DBG_PRINT_FRAME_RX
-static int rx_h_debug_print(struct nrc_trx_data *rx);
-#endif
-#if defined(CONFIG_SUPPORT_IBSS)
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 static int rx_h_ibss_get_bssid_tsf(struct nrc_trx_data *rx);
 #endif
-#ifdef CONFIG_SUPPORT_MESH_ROUTING
 static int rx_h_mesh(struct nrc_trx_data *rx);
+
+/*
+ * Explicit TX/RX handler arrays
+ * These replace the linker section-based registration
+ */
+
+/* TX handlers array */
+static const struct nrc_trx_handler nrc_tx_handlers[] = {
+	{.handler = nrc_tx_h_sta_pm, .vif_types = BIT(NL80211_IFTYPE_STATION)},
+	{.handler = tx_h_debug_state, .vif_types = NL80211_IFTYPE_ALL},
+	{.handler = tx_h_wfa_halow_filter, .vif_types = NL80211_IFTYPE_ALL},
+	{.handler = tx_h_managed_p2p_intf_addr,
+	 .vif_types = NL80211_IFTYPE_ALL},
+	{.handler = tx_h_put_iv, .vif_types = NL80211_IFTYPE_ALL},
+	{.handler = tx_h_put_qos_control, .vif_types = NL80211_IFTYPE_ALL},
+	{.handler = tx_h_twt_assoc, .vif_types = NL80211_IFTYPE_ALL},
+	{.handler = nrc_tx_h_bss_max_idle_period, .vif_types = NL80211_IFTYPE_ALL},
+};
+
+/* RX handlers array */
+static const struct nrc_trx_handler nrc_rx_handlers[] = {
+	{.handler = nrc_rx_h_fixup_ps_poll_sp,
+	 .vif_types = BIT(NL80211_IFTYPE_STATION)},
+	{.handler = rx_h_vendor, .vif_types = NL80211_IFTYPE_ALL},
+	{.handler = rx_h_decrypt, .vif_types = NL80211_IFTYPE_ALL},
+	{.handler = rx_h_check_sn, .vif_types = NL80211_IFTYPE_ALL},
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
+	{.handler = rx_h_ibss_get_bssid_tsf, .vif_types = NL80211_IFTYPE_ALL},
 #endif
+	{.handler = rx_h_action, .vif_types = NL80211_IFTYPE_ALL},
+	{.handler = rx_h_twt_assoc, .vif_types = NL80211_IFTYPE_ALL},
+	{.handler = rx_h_twt_monitor, .vif_types = NL80211_IFTYPE_ALL},
+	{.handler = rx_h_mesh, .vif_types = BIT(NL80211_IFTYPE_MESH_POINT)},
+	{.handler = nrc_rx_h_bss_max_idle_period, .vif_types = NL80211_IFTYPE_ALL},
+};
 
 static int is_eapol(struct sk_buff *skb, struct nrc *nw);
 static void setup_ba_session(struct nrc *nw, struct ieee80211_vif *vif,
@@ -100,6 +125,39 @@ static inline const char *get_mgmt_str(u8 subtype)
 /* TX */
 #define USF2SF(usf) \
 	((usf == 0) ? 1 : (usf == 1) ? 10 : (usf == 2) ? 1000 : 10000)
+
+/* A forwarded mesh frame may carry another VIF's hw queue (old mac80211): re-pick it from the TID */
+static void _nrc_fix_tx_hw_queue(struct ieee80211_vif *vif, struct sk_buff *skb)
+{
+	/* 802.1D user priority to AC (ieee802_1d_to_ac is not public) */
+	static const u8 tid_to_ac[8] = {
+		IEEE80211_AC_BE, IEEE80211_AC_BK, IEEE80211_AC_BK, IEEE80211_AC_BE,
+		IEEE80211_AC_VI, IEEE80211_AC_VI, IEEE80211_AC_VO, IEEE80211_AC_VO
+	};
+	struct ieee80211_tx_info *txi = IEEE80211_SKB_CB(skb);
+	struct ieee80211_hdr *mh = (void *)skb->data;
+	u8 tid = 0;
+	int ac;
+
+	if (!ieee80211_is_data(mh->frame_control))
+		return;
+
+	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+		if (txi->hw_queue == vif->hw_queue[ac])
+			return;
+	}
+	if (vif->cab_queue != IEEE80211_INVAL_HW_QUEUE &&
+	    txi->hw_queue == vif->cab_queue)
+		return;
+
+	if (ieee80211_is_data_qos(mh->frame_control))
+		tid = *ieee80211_get_qos_ctl(mh) & IEEE80211_QOS_CTL_TID_MASK;
+	ac = tid_to_ac[tid & 7];
+
+	VBS_TX("VIF%d hw_queue %u -> %u (tid %u)", hw_vifindex(vif),
+	       txi->hw_queue, vif->hw_queue[ac], tid);
+	txi->hw_queue = vif->hw_queue[ac];
+}
 
 static bool nrc_is_valid_vif(struct nrc *nw, struct ieee80211_vif *vif)
 {
@@ -202,13 +260,12 @@ static void nrc_debug_print_frame(struct ieee80211_hdr *hdr,
 }
 
 /**
- * nrc_mac_tx() - main tx routine
- *
+ * nrc_mac_tx_process() - main tx routine
  * @hw: the hardware
  * @control: tx control data
  * @skb: the skb
+ * @from_mac80211: true when called from the mac80211 tx callback
  */
-
 void nrc_mac_tx_process(struct ieee80211_hw *hw,
 			struct ieee80211_tx_control *control,
 			struct sk_buff *skb, bool from_mac80211)
@@ -233,6 +290,8 @@ void nrc_mac_tx_process(struct ieee80211_hw *hw,
 	int eapol_msg;
 	const char *drop_reason = NULL;
 
+	nrc_trx_stats_wlan_tx();
+
 	/* Track SKB allocation if from mac80211 (indirect allocation) */
 	if (from_mac80211) {
 		NRC_SKB_TRACK_ALLOC(hdev, skb, HIF_TYPE_FRAME, false, true);
@@ -250,6 +309,7 @@ void nrc_mac_tx_process(struct ieee80211_hw *hw,
 	/* Set BA Session */
 	if (tx.nw->params->ampdu_mode == NRC_AMPDU_AUTO) {
 		if (ieee80211_is_data_qos(mh->frame_control) &&
+		    !ieee80211_is_qos_nullfunc(mh->frame_control) &&
 		    !is_multicast_ether_addr(mh->addr1) &&
 		    !is_eapol(tx.skb, tx.nw)) {
 			setup_ba_session(tx.nw, tx.vif, tx.skb);
@@ -257,11 +317,15 @@ void nrc_mac_tx_process(struct ieee80211_hw *hw,
 	}
 
 	/* Only for PS STA */
-	if (tx.nw->vif[vif_id]->type == NL80211_IFTYPE_STATION) {
+	if (tx.nw->vif[vif_id] &&
+		tx.nw->vif[vif_id]->type == NL80211_IFTYPE_STATION) {
 		if (tx.nw->params->power_save == NRC_PS_MODEMSLEEP) {
 			if (tx.nw->hdev->ps.modem_enabled) {
 				struct sk_buff *skb1;
-				struct wim_pm_param *p;
+				struct wim_pm_param p = {
+					.ps_mode = tx.nw->params->power_save,
+					.ps_enable = false,
+				};
 				/**
 				 * ps_drv_state is used to check the driver's own power save state
 				 * when mac80211 is aware of the driver is in power saving state.
@@ -274,14 +338,14 @@ void nrc_mac_tx_process(struct ieee80211_hw *hw,
 				skb1 = nrc_hal_ops_wim_alloc_skb(
 					WIM_CMD_SET,
 					tlv_len(sizeof(struct wim_pm_param)));
-				p = nrc_hal_ops_wim_skb_add_tlv(
-					skb1, WIM_TLV_PS_ENABLE,
-					sizeof(struct wim_pm_param), NULL);
-				memset(p, 0, sizeof(struct wim_pm_param));
-				p->ps_mode = tx.nw->params->power_save;
-				p->ps_enable = false;
-				nrc_hal_ops_wim_request(skb1, 0, 0, false,
-							NULL);
+				/*
+				 * skb1 is not checked on purpose: on alloc failure
+				 * (already logged) add_tlv does nothing and request
+				 * returns -ENOMEM; p is copied, never dereferenced.
+				 */
+				nrc_hal_ops_wim_skb_add_tlv(skb1, WIM_TLV_PS_ENABLE,
+							    sizeof(p), &p);
+				nrc_hal_ops_wim_send(skb1, GFP_ATOMIC);
 				tx.nw->hdev->ps.modem_enabled = false;
 			}
 		}
@@ -309,7 +373,7 @@ void nrc_mac_tx_process(struct ieee80211_hw *hw,
 	} //if (tx.nw->vif[vif_id]->type == NL80211_IFTYPE_STATION)
 
 	/* Iterate over tx handlers */
-	for (i = 0; i < nrc_tx_handlers_count; i++) {
+	for (i = 0; i < ARRAY_SIZE(nrc_tx_handlers); i++) {
 		h = &nrc_tx_handlers[i];
 		if (!(h->vif_types & BIT(tx.vif->type)))
 			continue;
@@ -326,6 +390,8 @@ void nrc_mac_tx_process(struct ieee80211_hw *hw,
 		DBG_MAC("TX EAPOL(%d), ADDR1: %pM, ADDR2: %pM", eapol_msg,
 			mh->addr1, mh->addr2);
 	}
+
+	_nrc_fix_tx_hw_queue(tx.vif, tx.skb);
 
 	VBS_TX("xmit_frame vif=%d aid=%d len=%u", vif_id,
 	       (!!tx.sta ? tx.sta->aid : 0), tx.skb->len);
@@ -391,7 +457,7 @@ enum eapol_msg {
 static int is_eapol(struct sk_buff *skb, struct nrc *nw)
 {
 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
-	u16 hdrlen = ieee80211_hdrlen(hdr->frame_control);
+	u16 hdrlen;
 	u16 ethertype;
 	u8 *pos;
 
@@ -399,7 +465,14 @@ static int is_eapol(struct sk_buff *skb, struct nrc *nw)
 	struct eapol_key *key;
 	uint16_t key_info;
 
-	__le16 fc = hdr->frame_control;
+	__le16 fc;
+
+	/* frame_control is the first field read */
+	if (skb->len < sizeof(hdr->frame_control))
+		return EAPOL_MSG_NONE;
+
+	fc = hdr->frame_control;
+	hdrlen = ieee80211_hdrlen(fc);
 
 	if (!ieee80211_is_data(hdr->frame_control))
 		return EAPOL_MSG_NONE;
@@ -414,6 +487,10 @@ static int is_eapol(struct sk_buff *skb, struct nrc *nw)
 		hdrlen += 8; // CCMP Header
 	}
 
+	/* LLC/SNAP (6) and the ethertype (2) follow the MAC (+CCMP) header */
+	if (skb->len < (size_t)hdrlen + 8)
+		return EAPOL_MSG_NONE;
+
 	pos = skb->data + hdrlen;
 
 	pos += 6; /* rfc1042, aaaa 0300 0000 */
@@ -423,6 +500,11 @@ static int is_eapol(struct sk_buff *skb, struct nrc *nw)
 	if (ethertype != ETH_P_PAE) {
 		return EAPOL_MSG_NONE;
 	}
+
+	/* The EAPOL header and the Key descriptor must both be present */
+	if (skb->len < (size_t)hdrlen + 8 + sizeof(struct eapol_hdr) +
+			       sizeof(struct eapol_key))
+		return EAPOL_MSG_NONE;
 
 	ehdr = (struct eapol_hdr *)(pos + 2);
 	key = (struct eapol_key *)(pos + 2 + sizeof(struct eapol_hdr));
@@ -438,56 +520,14 @@ static int is_eapol(struct sk_buff *skb, struct nrc *nw)
 		uint16_t masked = key_info &
 				  (EAPOL_KEY_INFO_INSTALL | EAPOL_KEY_INFO_ACK);
 		if (masked == EAPOL_KEY_INFO_ACK) {
-#ifdef EAPOL_DEBUG
-			DBG_MAC("M1 RA:" MACSTR " (%x,%x,%x,%x,%x,%x,%x,%x)",
-				MAC2STR(hdr->addr1), key->replay_counter[0],
-				key->replay_counter[1], key->replay_counter[2],
-				key->replay_counter[3], key->replay_counter[4],
-				key->replay_counter[5], key->replay_counter[6],
-				key->replay_counter[7]);
-#endif
 			return EAPOL_MSG_M1;
 		} else if (masked ==
 			   (EAPOL_KEY_INFO_INSTALL | EAPOL_KEY_INFO_ACK)) {
-#ifdef EAPOL_DEBUG
-			DBG_MAC("M3 RA:" MACSTR " (%x,%x,%x,%x,%x,%x,%x,%x)",
-				MAC2STR(hdr->addr1), key->replay_counter[0],
-				key->replay_counter[1], key->replay_counter[2],
-				key->replay_counter[3], key->replay_counter[4],
-				key->replay_counter[5], key->replay_counter[6],
-				key->replay_counter[7]);
-#endif
 			return EAPOL_MSG_M3;
 		} else {
 			if (key->key_data_length > 0) {
-#ifdef EAPOL_DEBUG
-				DBG_MAC("M2 RA:" MACSTR
-					" (%x,%x,%x,%x,%x,%x,%x,%x)\n",
-					MAC2STR(hdr->addr1),
-					key->replay_counter[0],
-					key->replay_counter[1],
-					key->replay_counter[2],
-					key->replay_counter[3],
-					key->replay_counter[4],
-					key->replay_counter[5],
-					key->replay_counter[6],
-					key->replay_counter[7]);
-#endif
 				return EAPOL_MSG_M2;
 			} else {
-#ifdef EAPOL_DEBUG
-				DBG_MAC("M4 RA:" MACSTR
-					" (%x,%x,%x,%x,%x,%x,%x,%x)\n",
-					MAC2STR(hdr->addr1),
-					key->replay_counter[0],
-					key->replay_counter[1],
-					key->replay_counter[2],
-					key->replay_counter[3],
-					key->replay_counter[4],
-					key->replay_counter[5],
-					key->replay_counter[6],
-					key->replay_counter[7]);
-#endif
 				return EAPOL_MSG_M4;
 			}
 		}
@@ -525,9 +565,6 @@ static void setup_ba_session(struct nrc *nw, struct ieee80211_vif *vif,
 
 	/* Set up BA session if not created */
 	/* Find Peer STA with ADDR1  to set up BA Session */
-#ifdef CONFIG_S1G_CHANNEL
-	peer_sta->ht_cap.ht_supported = true;
-#endif /* #ifdef CONFIG_S1G_CHANNEL */
 	i_sta = to_i_sta(peer_sta);
 	if (!i_sta) {
 		ERR("Fail to set up BA. Fail to find nrc_sta (%pM)",
@@ -561,66 +598,6 @@ static const char *to_state(enum ieee80211_sta_state state)
 	};
 }
 
-#if NRC_DBG_PRINT_FRAME_TX
-static int tx_h_debug_print(struct nrc_trx_data *tx)
-{
-	struct ieee80211_sta *sta;
-	struct nrc_vif *i_vif;
-	struct nrc_sta *i_sta;
-	const struct ieee80211_hdr *hdr;
-	__le16 fc;
-
-	if (!tx) {
-		DBG_MAC("[%s] tx is NULL", __func__);
-		return 0;
-	}
-
-	i_vif = to_i_vif(tx->vif);
-	if (!i_vif) {
-		DBG_MAC("[%s] vif is NULL", __func__);
-		return 0;
-	}
-
-	hdr = (const struct ieee80211_hdr *)tx->skb->data;
-	fc = hdr->frame_control;
-
-	DBG_MAC("[%s] %s vif:%d type:%d sype:%d, protected:%d", __func__,
-		(tx->vif->type == NL80211_IFTYPE_STATION) ? "STA" :
-		(tx->vif->type == NL80211_IFTYPE_AP)	  ? "AP" :
-		(tx->vif->type == NL80211_IFTYPE_ADHOC)	  ? "ADHOC" :
-							    "MONITORP",
-		i_vif->index, WLAN_FC_GET_TYPE(fc), WLAN_FC_GET_STYPE(fc),
-		ieee80211_has_protected(fc));
-
-	if (is_unicast_ether_addr(hdr->addr1)) {
-		sta = ieee80211_find_sta(tx->vif, hdr->addr1);
-		if (!sta) {
-			DBG_MAC("[%s] Unable to find %pM in mac80211", __func__,
-				hdr->addr1);
-			return 0;
-		}
-	}
-
-	i_sta = to_i_sta(sta);
-	if (!i_sta) {
-		DBG_MAC("[%s] Unable to find %pM in nrc drv", __func__,
-			hdr->addr1);
-		return 0;
-	}
-
-	// set filter here : add filter as you wish
-	//eg. ieee80211_is_data(fc) ieee80211_is_mgmt(fc)
-	//eg. ieee80211_is_assoc_req
-	if (ieee80211_is_deauth(fc)) {
-		print_hex_dump(KERN_DEBUG,
-			       "tx deauth frame: ", DUMP_PREFIX_NONE, 16, 1,
-			       tx->skb->data, tx->skb->len, false);
-	}
-	return 0;
-}
-
-#endif //#if NRC_DBG_PRINT_FRAME_TX
-
 static int tx_h_debug_state(struct nrc_trx_data *tx)
 {
 	struct ieee80211_sta *sta;
@@ -633,7 +610,9 @@ static int tx_h_debug_state(struct nrc_trx_data *tx)
 	     is_eapol(tx->skb, tx->nw)))
 		return 0;
 
+	rcu_read_lock();
 	sta = ieee80211_find_sta(tx->vif, hdr->addr1);
+	rcu_read_unlock();
 
 	if (!sta) {
 		DBG_MAC("Unable to find %pM", hdr->addr1);
@@ -664,29 +643,6 @@ static int tx_h_wfa_halow_filter(struct nrc_trx_data *tx)
 	return 0;
 }
 
-static int tx_h_frame_filter(struct nrc_trx_data *tx)
-{
-	const struct ieee80211_hdr *hdr;
-	__le16 fc;
-
-	if (!tx) {
-		DBG_MAC("[%s] tx is NULL", __func__);
-		return 0;
-	}
-
-	if (tx->nw->params->discard_deauth &&
-	    tx->vif->type == NL80211_IFTYPE_STATION) {
-		hdr = (const struct ieee80211_hdr *)tx->skb->data;
-		fc = hdr->frame_control;
-		if (ieee80211_is_deauth(fc)) {
-			DBG_MAC("[%s] discard TX deauth frame", __func__);
-			return -1;
-		}
-	}
-	return 0;
-}
-
-#ifdef CONFIG_SUPPORT_P2P
 static int tx_h_managed_p2p_intf_addr(struct nrc_trx_data *tx)
 {
 	struct ieee80211_mgmt *mgmt = NULL;
@@ -753,14 +709,17 @@ static int tx_h_managed_p2p_intf_addr(struct nrc_trx_data *tx)
 	return 0;
 }
 
-#endif
-
 /**
- * tx_h_put_iv() - Put a space for IV header.
+ * tx_h_put_iv() - Put a space for IV header, or the IV itself.
  *
  * @tx: points to the tx context.
  *
- * If IEEE80211_SKB_CB(@tx->skb)
+ * A key with IEEE80211_KEY_FLAG_PUT_IV_SPACE has its TX PN assigned here
+ * (WIM_KEY_FLAG_HOST_PN): mac80211 left room for the CCMP header, and the
+ * MPDU takes WIM_HOST_PN_STRIDE PNs so that the target can number its
+ * fragments without a counter of its own.
+ *
+ * Return: 0 (the frame always continues).
  */
 static int tx_h_put_iv(struct nrc_trx_data *tx)
 {
@@ -770,16 +729,32 @@ static int tx_h_put_iv(struct nrc_trx_data *tx)
 	struct ieee80211_hdr *mh = (void *)skb->data;
 	__le16 fc = mh->frame_control;
 	int hdrlen = ieee80211_hdrlen(fc);
+	u8 *iv;
+	u64 pn;
 
-	if (ieee80211_has_protected(fc) && key &&
-	    !(key->flags & IEEE80211_KEY_FLAG_GENERATE_IV))
+	if (!ieee80211_has_protected(fc) || !key)
+		return 0;
+
+	if (key->flags & IEEE80211_KEY_FLAG_PUT_IV_SPACE) {
+		pn = atomic64_add_return(WIM_HOST_PN_STRIDE, &key->tx_pn) -
+			(WIM_HOST_PN_STRIDE - 1);
+		iv = skb->data + hdrlen;
+		iv[0] = pn;
+		iv[1] = pn >> 8;
+		iv[2] = 0;
+		iv[3] = 0x20 | (key->keyidx << 6);	/* ExtIV */
+		iv[4] = pn >> 16;
+		iv[5] = pn >> 24;
+		iv[6] = pn >> 32;
+		iv[7] = pn >> 40;
+	} else if (!(key->flags & IEEE80211_KEY_FLAG_GENERATE_IV)) {
 		memcpy(skb_push(skb, key->iv_len), mh, hdrlen);
+	}
 
 	return 0;
 }
 
-#if defined(CONFIG_CONVERT_NON_QOSDATA)
-static bool ieee80211_is_data_data(__le16 fc)
+static bool nrc_is_data_data(__le16 fc)
 {
 	return (fc &
 		cpu_to_le16(IEEE80211_FCTL_FTYPE | IEEE80211_FCTL_STYPE)) ==
@@ -823,6 +798,7 @@ static void insert_qos_ctrl_field_in_skb(struct sk_buff *skb,
  *
  * @tx: points to the tx context.
  *
+ * Return: 0 (the frame always continues).
  */
 static int tx_h_put_qos_control(struct nrc_trx_data *tx)
 {
@@ -831,7 +807,7 @@ static int tx_h_put_qos_control(struct nrc_trx_data *tx)
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	u16 fc = mh->frame_control;
 
-	if (ieee80211_is_data_data(fc)) {
+	if (nrc_is_data_data(fc)) {
 		/*
 		 * Skip QoS insertion only when mac80211 has already
 		 * SW-encrypted the frame (hw_key == NULL with Protected set).
@@ -845,8 +821,6 @@ static int tx_h_put_qos_control(struct nrc_trx_data *tx)
 	}
 	return 0;
 }
-
-#endif /* if defined (CONFIG_CONVERT_NON_QOSDATA) */
 
 static int tx_h_twt_assoc(struct nrc_trx_data *tx)
 {
@@ -869,12 +843,15 @@ static int tx_h_twt_assoc(struct nrc_trx_data *tx)
 	}
 
 	len = sizeof(struct ieee80211_twt_setup_assoc_ie) + 8;
-#ifdef NRC_TWT_VENDOR_IE_ENABLE
 	len += sizeof(struct ieee80211_twt_setup_vendor_ie);
-#endif
 
 	new_skb = skb_copy_expand(skb, nw->hw->extra_tx_headroom, len,
 				  GFP_ATOMIC);
+	if (!new_skb) {
+		pr_err("[%s] skb_copy_expand failed\n", __func__);
+		tx->skb = skb;
+		goto done;
+	}
 	/* Track FRAME SKB free (TX path - replaced with expanded SKB) */
 	NRC_SKB_TRACK_FREE(nw->hdev, skb, HIF_TYPE_FRAME, false, false);
 	tx->skb = new_skb;
@@ -887,26 +864,30 @@ done:
 
 /* RX */
 
+/* MPDU bytes needed to read frame_control / addr2 of the MAC header */
+#define NRC_RX_FC_END		2
+#define NRC_RX_ADDR2_END	16
+
 static void nrc_mac_rx_h_status(struct nrc *nw, struct sk_buff *skb)
 {
 	struct frame_hdr *fh;
 	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
 	struct ieee80211_hdr *mh;
+	uint8_t mcs, bw = 0;
+	unsigned int mpdu_len;
 
 	fh = (void *)skb->data; /* frame header */
-	mh = (void *)(skb->data + nw->hdev->fw.info.rx_head_size -
-		      sizeof(struct hif));
+	mh = (void *)(skb->data + (nw->hdev->fw.info.rx_head_size -
+				   sizeof(struct hif)));
+
+	/* nrc_mac_rx has already checked skb->len against the frame header */
+	mpdu_len = skb->len - (nw->hdev->fw.info.rx_head_size - sizeof(struct hif));
 
 	memset(status, 0, sizeof(*status));
 
 	status->signal = fh->flags.rx.rssi;
 	status->boottime_ns = ktime_to_ns(ktime_get_boottime());
-#if defined(CONFIG_S1G_CHANNEL)
-	status->freq = (fh->info.rx.frequency) / 10;
-	status->freq_offset = (fh->info.rx.frequency % 10 ? 1 : 0);
-#else
 	status->freq = fh->info.rx.frequency;
-#endif /* defined(CONFIG_S1G_CHANNEL) */
 	status->band = nw->band; /* I hate this */
 	status->rate_idx = 0;
 	if (fh->flags.rx.error_mic)
@@ -914,13 +895,37 @@ static void nrc_mac_rx_h_status(struct nrc *nw, struct sk_buff *skb)
 	if (fh->flags.rx.iv_stripped)
 		status->flag |= RX_FLAG_IV_STRIPPED;
 
+	/* Read MAC header fields only inside the MPDU (a promisc NDP has none) */
+	if (mpdu_len < NRC_RX_FC_END)
+		return;
 	if (mh->frame_control & 0x0400) {
 		status->flag |= RX_FLAG_ALLOW_SAME_PN;
 	}
 
-	//update snr and rssi only if signal monitor is enabled
-	nrc_stats_update(mh->addr2, fh->flags.rx.snr, fh->flags.rx.rssi);
-	//nrc_stats_print();
+	/* Modulation of this frame, from the S1G SIG the firmware puts between
+	 * the frame header and the MAC header (the monitor path parses the
+	 * same field for radiotap). Only read it when the header really is
+	 * that long; 0xff means "unknown" and leaves the stored value alone.
+	 */
+	mcs = 0xff;
+	if (nw->hdev->fw.info.rx_head_size - sizeof(struct hif) >=
+	    sizeof(struct frame_hdr) + sizeof(struct sigS1g) +
+		    sizeof(struct rxInfo)) {
+		struct sigS1g *sig = (void *)(skb->data +
+					      sizeof(struct frame_hdr));
+		struct rxInfo *rxi = (void *)(sig + 1);
+		bool one_m = rxi->bandwidth == WIM_BW_1M ||
+			     (rxi->bandwidth == WIM_BW_2M &&
+			      rxi->format == WIM_S1G_DUP_1M);
+
+		mcs = one_m ? sig->flags.s1g1M.mcs : sig->flags.s1gShort.mcs;
+		bw = rxi->bandwidth;
+	}
+
+	/* per-station signal and rate: mesh metric, debugfs, cli_app show signal */
+	if (mpdu_len >= NRC_RX_ADDR2_END)
+		nrc_stats_update(mh->addr2, fh->flags.rx.snr, fh->flags.rx.rssi,
+				 mcs, bw);
 
 	if (ieee80211_is_probe_resp(mh->frame_control))
 		if (nrc_stats_channel_noise_update(
@@ -956,6 +961,40 @@ static int nrc_vendor_ann_event(struct nrc *nw, const u8 *data, u16 len,
 	cfg80211_vendor_event(skb, GFP_ATOMIC);
 
 	return 0;
+}
+
+/*
+ * S1G beacons are Extension frames, so their elements do not begin where an
+ * ordinary beacon's do. The fixed part is fc(2) + duration(2) + sa(6) +
+ * timestamp(4) + change_seq(1) = 15 bytes, followed by up to three optional
+ * fixed-length fields whose presence the frame control advertises
+ * (IEEE 802.11-2024, 9.3.4.3).
+ *
+ * The masks are spelled out here instead of calling the kernel's
+ * ieee80211_s1g_optional_len() or ieee80211_s1g_has_*(): the former is
+ * implemented with the latter, so depending on either assumes the same recent
+ * header. These bit positions are fixed by the standard, and this
+ * repository's own firmware view of the header agrees with them
+ * (wlan/protocol_11ah.h: next_tbtt_present, cssid_present, ano_present).
+ */
+#define NRC_S1G_BCN_NEXT_TBTT	0x0100	/* fc bit 8  -> 3 bytes */
+#define NRC_S1G_BCN_CSSID	0x0200	/* fc bit 9  -> 4 bytes */
+#define NRC_S1G_BCN_ANO		0x0400	/* fc bit 10 -> 1 byte */
+
+static u16 nrc_s1g_beacon_ies_offset(__le16 fc)
+{
+	u16 off = offsetof(struct ieee80211_ext, u.s1g_beacon.variable);
+	u16 flags = le16_to_cpu(fc);
+
+	/* Each advertised optional field pushes the elements further back. */
+	if (flags & NRC_S1G_BCN_NEXT_TBTT)
+		off += 3;
+	if (flags & NRC_S1G_BCN_CSSID)
+		off += 4;
+	if (flags & NRC_S1G_BCN_ANO)
+		off += 1;
+
+	return off;
 }
 
 static int rx_h_vendor(struct nrc_trx_data *rx)
@@ -998,7 +1037,13 @@ static int rx_h_vendor(struct nrc_trx_data *rx)
 						    i_vif->beacon_timeout));
 		}
 
-		ies_offset = offsetof(struct ieee80211_mgmt, u.beacon.variable);
+		/* Pick the offset for the frame we actually got -- an S1G beacon
+		 * is an Extension frame with a different fixed header. */
+		if (ieee80211_is_s1g_beacon(fc))
+			ies_offset = nrc_s1g_beacon_ies_offset(fc);
+		else
+			ies_offset = offsetof(struct ieee80211_mgmt,
+					      u.beacon.variable);
 
 	} else if (ieee80211_is_probe_req(fc)) {
 		DBG_RX("Probe Request");
@@ -1016,7 +1061,10 @@ static int rx_h_vendor(struct nrc_trx_data *rx)
 		DBG_RX("Data");
 	}
 
-	if (ies_offset == 0)
+	/* Bound the subtraction below: skb->len is unsigned, so a frame shorter
+	 * than the header it claims would wrap to ~4 GiB, and on 64-bit kernels
+	 * the element scan would then walk off the end of the buffer. */
+	if (ies_offset == 0 || rx->skb->len <= ies_offset)
 		goto done;
 
 	for (i = 0; i < ARRAY_SIZE(ann_subs); i++) {
@@ -1039,7 +1087,7 @@ static void nrc_rx_handler(void *data, u8 *mac, struct ieee80211_vif *vif)
 {
 	struct nrc_trx_data *rx = data;
 	struct ieee80211_hdr *mh = (struct ieee80211_hdr *)rx->skb->data;
-	struct ieee80211_sta *sta;
+	struct ieee80211_sta *sta = NULL;
 	const struct nrc_trx_handler *h;
 	int res = 0;
 	int i;
@@ -1060,28 +1108,24 @@ static void nrc_rx_handler(void *data, u8 *mac, struct ieee80211_vif *vif)
 	 * fc(2) + duration(2) + sa(6) + timestamp(4) + change_seq(1) + ...
 	 */
 	if (!ieee80211_is_s1g_beacon(mh->frame_control)) {
-		sta = ieee80211_find_all_sta(vif, mh->addr2);
+		/* addr2 ends at byte 16: a shorter MPDU (ACK, CTS) has none */
+		if (rx->skb->len >= NRC_RX_ADDR2_END)
+			sta = nrc_find_all_sta(vif, mh->addr2);
 	} else {
 		struct ieee80211_ext *ext_h =
 			(struct ieee80211_ext *)rx->skb->data;
-		sta = ieee80211_find_all_sta(vif, ext_h->u.s1g_beacon.sa);
+		sta = nrc_find_all_sta(vif, ext_h->u.s1g_beacon.sa);
 	}
 
-#if defined(CONFIG_SUPPORT_BEACON_BYPASS)
-	if (!rx->nw->params->enable_beacon_bypass) {
-#endif /* CONFIG_SUPPORT_BEACON_BYPASS */
-		if (!sta)
-			goto rxh_out;
-#if defined(CONFIG_SUPPORT_BEACON_BYPASS)
-	}
-#endif /* CONFIG_SUPPORT_BEACON_BYPASS */
+	if (!sta && !rx->nw->params->enable_beacon_bypass)
+		goto rxh_out;
 
 	/* The received frame is from @sta to @vif */
 	rx->vif = vif;
 	rx->sta = sta;
 
 	/* Call rx handlers */
-	for (i = 0; i < nrc_rx_handlers_count; i++) {
+	for (i = 0; i < ARRAY_SIZE(nrc_rx_handlers); i++) {
 		h = &nrc_rx_handlers[i];
 		if (!(h->vif_types & BIT(vif->type)))
 			continue;
@@ -1093,16 +1137,90 @@ static void nrc_rx_handler(void *data, u8 *mac, struct ieee80211_vif *vif)
 
 rxh_out:
 	rcu_read_unlock();
-	rx->result = res;
+	/* Called per vif: a later vif must not clear an earlier refusal */
+	if (rx->result >= 0)
+		rx->result = res;
+}
+
+/*
+ * Shortest 802.11 MPDU the RX handlers may parse: frame_control, duration and
+ * addr1 (an ACK or CTS). PV0 only; FCS excluded (the monitor path adds it).
+ */
+#define NRC_RX_MIN_80211_LEN	10
+
+/*
+ * Drop a frame shorter than the frame header. Outside
+ * promisc, a frame under frame header + NRC_RX_MIN_80211_LEN is dropped too:
+ * NDP (length 0) and MPDUs under 10 octets, including short PV1. Longer PV1
+ * frames are not filtered here and the host does not parse them as PV1.
+ */
+static bool nrc_mac_rx_too_short(unsigned int len, unsigned int fh_len,
+				 bool promisc)
+{
+	if (len < fh_len)
+		return true;
+	return !promisc && len - fh_len < NRC_RX_MIN_80211_LEN;
 }
 
 static int nrc_mac_s1g_monitor_rx(struct nrc *nw, struct sk_buff *skb);
+
+/**
+ * nrc_mac_rx_gate() - Open or close RX delivery to mac80211
+ * @nw: points to NRC controller data
+ * @open: true at the end of a successful mac80211 .start; false at the start
+ *        of .start (restart/resume call it without .stop) and of .stop
+ *
+ * mac80211 syncs its RX tasklet when .stop returns and then marks itself
+ * stopped; a frame handed over after that hits WARN_ON(!local->started) in
+ * ieee80211_rx_list(). Closing takes the gate lock, so once it returns no
+ * delivery is in progress.
+ */
+void nrc_mac_rx_gate(struct nrc *nw, bool open)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&nw->rx_gate_lock, flags);
+	nw->rx_gate_open = open;
+	spin_unlock_irqrestore(&nw->rx_gate_lock, flags);
+}
+
+/**
+ * nrc_mac_rx_deliver() - Hand an RX frame to mac80211 if the gate is open
+ * @nw: points to NRC controller data
+ * @skb: frame for ieee80211_rx_irqsafe(); freed here if dropped
+ *
+ * Return: true if handed to mac80211, false if dropped.
+ */
+bool nrc_mac_rx_deliver(struct nrc *nw, struct sk_buff *skb)
+{
+	unsigned long flags;
+	bool open;
+
+	spin_lock_irqsave(&nw->rx_gate_lock, flags);
+	open = nw->rx_gate_open;
+	if (open)
+		ieee80211_rx_irqsafe(nw->hw, skb);
+	spin_unlock_irqrestore(&nw->rx_gate_lock, flags);
+
+	if (!open) {
+		DBG_MAC("mac80211 not started, drop RX frame");
+		dev_kfree_skb_any(skb);
+	}
+	return open;
+}
+
+/* frame injection (debug netlink op) */
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_mac_rx_deliver);
+#endif
 
 /**
  * nrc_mac_rx() - main rx routine
  *
  * @nw: points to NRC controller data
  * @skb: a received frame with the leading HIF header peeled off.
+ *
+ * Return: 0, or the S1G monitor RX result in monitor mode.
  */
 int nrc_mac_rx(struct nrc *nw, struct sk_buff *skb)
 {
@@ -1110,12 +1228,13 @@ int nrc_mac_rx(struct nrc *nw, struct sk_buff *skb)
 		.nw = nw,
 		.skb = skb,
 	};
-	struct frame_hdr *fh;
 	struct ieee80211_hdr *mh;
 	__le16 fc;
 	int ret = 0;
 	u64 now = 0, diff = 0;
 	int eapol_msg;
+
+	nrc_trx_stats_wlan_rx();
 
 	if (!NRC_DRV_IS_READY(nw->hdev)) {
 		WARN_MAC("Target not ready (drv=%s ps=%s), discarding RX frame",
@@ -1132,6 +1251,16 @@ int nrc_mac_rx(struct nrc *nw, struct sk_buff *skb)
 		return 0;
 	}
 
+	/* Drop a frame too short for its headers before anything parses it */
+	if (nrc_mac_rx_too_short(skb->len, nw->hdev->fw.info.rx_head_size - sizeof(struct hif),
+				 nw->promisc)) {
+		atomic_inc(&nw->drops.rx_short);
+		pr_warn_ratelimited("nrc: drop short rx frame (len=%u)\n",
+				    skb->len);
+		NRC_SKB_TRACK_FREE(nw->hdev, skb, HIF_TYPE_FRAME, true, false);
+		return 0;
+	}
+
 	nrc_mac_rx_h_status(nw, skb);
 
 	if (nw->promisc) {
@@ -1139,7 +1268,6 @@ int nrc_mac_rx(struct nrc *nw, struct sk_buff *skb)
 		return ret;
 	}
 
-	fh = (void *)skb->data; /* frame header */
 
 	/* Peel off frame header */
 	skb_pull(skb, nw->hdev->fw.info.rx_head_size - sizeof(struct hif));
@@ -1196,71 +1324,27 @@ int nrc_mac_rx(struct nrc *nw, struct sk_buff *skb)
 
 		if ((ieee80211_is_assoc_req(mh->frame_control) ||
 		     ieee80211_is_reassoc_req(mh->frame_control)) &&
-		    rx.sta) {
+		    rx.sta &&
+		    /* listen_interval sits at the same offset in both
+		     * requests; a shorter frame keeps the old value */
+		    skb->len >= offsetofend(struct ieee80211_mgmt,
+					   u.assoc_req.listen_interval)) {
 			struct nrc_sta *i_sta = to_i_sta(rx.sta);
 			struct ieee80211_mgmt *mgmt =
 				(struct ieee80211_mgmt *)skb->data;
+			BUILD_BUG_ON(offsetof(struct ieee80211_mgmt, u.assoc_req.listen_interval) !=
+				     offsetof(struct ieee80211_mgmt, u.reassoc_req.listen_interval));
 			i_sta->listen_interval =
 				mgmt->u.assoc_req.listen_interval;
 		}
 
-		/* Modified assoc issue after STA OFF/ON (connection without deauth) */
-		if (ieee80211_is_auth(mh->frame_control) && rx.sta && rx.vif &&
-		    rx.vif->type == NL80211_IFTYPE_AP) {
-			struct nrc_sta *i_sta = to_i_sta(rx.sta);
-			if (i_sta && i_sta->state > IEEE80211_STA_NOTEXIST) {
-				struct ieee80211_mgmt *mgmt =
-					(struct ieee80211_mgmt *)skb->data;
-				struct sk_buff *skb_deauth;
-				/* Pretend to receive a deauth from @sta */
-				skb_deauth = ieee80211_deauth_get(
-					nw->hw, mgmt->bssid, mgmt->sa,
-					mgmt->bssid, WLAN_REASON_DEAUTH_LEAVING,
-					NULL, false);
-				if (!skb_deauth) {
-					DBG_STATE("%s Fail to alloc skb",
-						  __func__);
-					/* Track FRAME SKB free (RX path from SPI) */
-					NRC_SKB_TRACK_FREE(nw->hdev, skb,
-							   HIF_TYPE_FRAME, true,
-							   false);
-					return 0;
-				}
-				DBG_MAC("%s: %pM connected, but auth received. send to kernel after convert auth -> deauth.",
-					__func__, mgmt->sa);
-				ieee80211_rx_irqsafe(nw->hw, skb_deauth);
-				/* Track FRAME SKB free (RX path - passed to kernel) */
-				NRC_SKB_TRACK_FREE(nw->hdev, NULL,
-						   HIF_TYPE_FRAME, true, true);
-
-				/* Track FRAME SKB free (RX path from SPI) */
-				NRC_SKB_TRACK_FREE(nw->hdev, skb,
-						   HIF_TYPE_FRAME, true, false);
-				return 0;
-			}
-		}
-
-#if NRC_DBG_PRINT_ARP_FRAME
-		if (ieee80211_is_data_qos(fc)) {
-			/* find to LLC TYPE field to check ARP */
-			uint8_t *ptr;
-			uint16_t llc_type;
-			uint8_t ccmp_hdr = 0;
-			if (ieee80211_has_protected(fc)) {
-				ccmp_hdr = 8;
-			}
-			ptr = (uint8_t *)mh +
-			      (ieee80211_hdrlen(fc) + ccmp_hdr + 6); //6(LLC)
-			llc_type = *((uint16_t *)ptr);
-			if (llc_type == htons(ETH_P_ARP)) {
-				DBG_PS("[%s] RX ARP [type:%d sype:%d, protected:%d, len:%d]",
-				       __func__, WLAN_FC_GET_TYPE(fc),
-				       WLAN_FC_GET_STYPE(fc),
-				       ieee80211_has_protected(fc),
-				       rx.skb->len);
-			}
-		}
-#endif
+		/*
+		 * Authentication frames from an associated STA are left to
+		 * mac80211/hostapd. The driver no longer synthesizes a deauth
+		 * from an incoming Auth: an unprotected Auth must not be able to
+		 * tear down a PMF-protected session, and re-authentication
+		 * (including SA Query) is already handled by mac80211/hostapd.
+		 */
 
 		eapol_msg = is_eapol(rx.skb, nw);
 		if (eapol_msg) {
@@ -1296,7 +1380,7 @@ int nrc_mac_rx(struct nrc *nw, struct sk_buff *skb)
 		/* Track FRAME SKB before passing to mac80211 (ownership transfer) */
 		/* Note: mac80211 will free this SKB, so count only without freeing */
 		NRC_SKB_TRACK_FREE(nw->hdev, NULL, HIF_TYPE_FRAME, true, true);
-		ieee80211_rx_irqsafe(nw->hw, rx.skb);
+		nrc_mac_rx_deliver(nw, rx.skb);
 
 		if (ieee80211_is_data(fc))
 			nrc_ps_dyn_start(nw, 0, NRC_PS_REASON_DRV_RX_WAKEUP);
@@ -1308,7 +1392,8 @@ int nrc_mac_rx(struct nrc *nw, struct sk_buff *skb)
 			}
 		}
 	} else {
-		ERR("RX handler error (%d)", rx.result);
+		atomic_inc(&nw->drops.rx_handler);
+		DBG_RX("drop rx frame, handler result %d", rx.result);
 		NRC_SKB_TRACK_FREE(nw->hdev, skb, HIF_TYPE_FRAME, true, false);
 	}
 
@@ -1317,11 +1402,14 @@ int nrc_mac_rx(struct nrc *nw, struct sk_buff *skb)
 
 /**
  * rx_h_decrypt() - increase the length of a frame by icv length
+ * @rx: received frame and its context
  *
  * TODO:
  * - Verify if using key information stored in i_sta is valid.
  * - Consider using ieee80211_iter_key to find the key.
  * - What if multiple keys for a station?
+ *
+ * Return: 0 (the frame always continues).
  */
 static int rx_h_decrypt(struct nrc_trx_data *rx)
 {
@@ -1358,7 +1446,8 @@ static int rx_h_decrypt(struct nrc_trx_data *rx)
 	 * Since mac80211 trims it if RX_FLAG_IV_STRIPPED, we need to
 	 * increment @skb->len by that amount.
 	 */
-	key = is_multicast_ether_addr(mh->addr1) ? i_sta->gtk : i_sta->ptk;
+	key = is_multicast_ether_addr(mh->addr1) ? rcu_dereference(i_sta->gtk) :
+						     rcu_dereference(i_sta->ptk);
 
 	if (!key) {
 		/* driver does NOT have GTK on HYBRID SEC mode */
@@ -1378,17 +1467,11 @@ static int rx_h_decrypt(struct nrc_trx_data *rx)
 	case WLAN_CIPHER_SUITE_WEP104:
 	case WLAN_CIPHER_SUITE_TKIP:
 	case WLAN_CIPHER_SUITE_CCMP:
-#ifdef CONFIG_SUPPORT_CCMP_256
 	case WLAN_CIPHER_SUITE_CCMP_256:
-#endif
-#ifdef CONFIG_SUPPORT_GCMP
 	case WLAN_CIPHER_SUITE_GCMP:
 	case WLAN_CIPHER_SUITE_GCMP_256:
-#endif
-#ifdef CONFIG_SUPPORT_GMAC
 	case WLAN_CIPHER_SUITE_BIP_GMAC_128:
 	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
-#endif
 
 		rx->skb->len += key->icv_len;
 		break;
@@ -1430,7 +1513,11 @@ static int rx_h_check_sn(struct nrc_trx_data *rx)
 	 */
 
 	fc = hdr->frame_control;
-	if (ieee80211_is_data_qos(fc) && !is_multicast_ether_addr(hdr->addr1)) {
+	/* The TID and SN are read from the QoS header: a frame shorter than
+	 * that header is left to mac80211 to drop */
+	if (ieee80211_is_data_qos(fc) &&
+	    rx->skb->len >= ieee80211_hdrlen(fc) &&
+	    !is_multicast_ether_addr(hdr->addr1)) {
 		struct nrc_sta *i_sta = to_i_sta(rx->sta);
 		u8 tid = ieee80211_get_tid(hdr);
 		if (tid < NRC_MAX_TID && i_sta->rx_ba_session[tid].started) {
@@ -1461,7 +1548,7 @@ static int rx_h_check_sn(struct nrc_trx_data *rx)
 	return 0;
 }
 
-#if defined(CONFIG_SUPPORT_IBSS)
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 extern u64 current_bssid_beacon_timestamp;
 static int rx_h_ibss_get_bssid_tsf(struct nrc_trx_data *rx)
 {
@@ -1469,6 +1556,11 @@ static int rx_h_ibss_get_bssid_tsf(struct nrc_trx_data *rx)
 	__le16 fc = mgmt->frame_control;
 
 	if (rx->vif->type != NL80211_IFTYPE_ADHOC)
+		return 0;
+
+	/* bssid and the beacon timestamp are read below: skip a frame too
+	 * short to hold them */
+	if (rx->skb->len < offsetofend(struct ieee80211_mgmt, u.beacon.timestamp))
 		return 0;
 
 	if (rx->vif->type == NL80211_IFTYPE_ADHOC && ieee80211_is_beacon(fc) &&
@@ -1481,7 +1573,7 @@ static int rx_h_ibss_get_bssid_tsf(struct nrc_trx_data *rx)
 	return 0;
 }
 
-#endif /* CONFIG_SUPPORT_IBSS */
+#endif /* CONFIG_NRC7394_IBSS */
 
 static int rx_h_action(struct nrc_trx_data *rx)
 {
@@ -1497,18 +1589,30 @@ static int rx_h_action(struct nrc_trx_data *rx)
 		return 0;
 	}
 
+	/* Category and action code follow the 24-byte header */
+	if (unlikely(rx->skb->len < offsetof(struct ieee80211_mgmt, u.action.u.chan_switch.variable)))
+		return -1;
+
 	if (unlikely(mgmt->u.action.category != WLAN_CATEGORY_S1G))
 		return 0;
 
-	/* The driver handles TWT action frames itself instead of the mac80211 TWT ops */
+	/* Currently, No use twt ops of the mac80211 upper layer that is supported from version 5.15.56 */
 	switch (mgmt->u.action.u.chan_switch
 			.action_code) { /* same struct format */
 	case WLAN_S1G_TWT_SETUP: /* 6 */
 		DBG_MAC("Action: TWT Setup");
+		/* Dialog token, TWT element header and the fields read */
+		if (unlikely(rx->skb->len < offsetof(struct ieee80211_mgmt, u.action.u.chan_switch.variable) +
+				sizeof(struct ieee80211_twt_setup) +
+				sizeof(struct ieee80211_twt_params)))
+			return -1;
 		nrc_mac_rx_twt_setup(nw, sta, mgmt);
 		break;
 	case WLAN_S1G_TWT_TEARDOWN: /* 7 */
 		DBG_MAC("Action: TWT Teardown");
+		/* Flow ID byte */
+		if (unlikely(rx->skb->len < offsetof(struct ieee80211_mgmt, u.action.u.chan_switch.variable) + 1))
+			return -1;
 		nrc_mac_rx_twt_teardown(nw, sta, mgmt);
 		break;
 	case WLAN_S1G_TWT_INFORMATION: /* 11 */
@@ -1562,6 +1666,10 @@ static int rx_h_twt_monitor(struct nrc_trx_data *rx)
 		goto done;
 	}
 
+	/* QoS control sits at the end of the header; drop a shorter frame */
+	if (unlikely(skb->len < ieee80211_hdrlen(fc)))
+		return -1;
+
 	qc = ieee80211_get_qos_ctl(hdr);
 
 	/*
@@ -1583,71 +1691,6 @@ done:
 	return 0;
 }
 
-#if NRC_DBG_PRINT_FRAME_RX
-static int rx_h_debug_print(struct nrc_trx_data *rx)
-{
-	struct ieee80211_sta *sta;
-	struct ieee80211_hdr *hdr;
-	struct nrc_sta *i_sta;
-	struct nrc_vif *i_vif;
-	struct ieee80211_rx_status *status;
-	__le16 fc;
-
-	if (!rx) {
-		DBG_MAC("[%s] rx is NULL", __func__);
-		return 0;
-	}
-
-	if (!rx->sta) {
-		DBG_MAC("[%s] rx->sta is NULL", __func__);
-		return 0;
-	}
-
-	i_sta = to_i_sta(rx->sta);
-	i_vif = to_i_vif(rx->vif);
-	hdr = (struct ieee80211_hdr *)rx->skb->data;
-	fc = hdr->frame_control;
-
-	DBG_MAC("[%s] %s vif:%d type:%d sype:%d, protected:%d", __func__,
-		(rx->vif->type == NL80211_IFTYPE_STATION) ? "STA" :
-		(rx->vif->type == NL80211_IFTYPE_AP)	  ? "AP" :
-							    "MONITORP",
-		i_vif->index, WLAN_FC_GET_TYPE(fc), WLAN_FC_GET_STYPE(fc),
-		ieee80211_has_protected(fc));
-
-	if (is_unicast_ether_addr(hdr->addr2)) {
-		sta = ieee80211_find_sta(rx->vif, hdr->addr2);
-		if (!sta) {
-			DBG_MAC("[%s] Unable to find %pM in mac80211", __func__,
-				hdr->addr2);
-			return 0;
-		}
-	}
-
-	i_sta = to_i_sta(sta);
-	if (!i_sta) {
-		DBG_MAC("[%s] Unable to find %pM in nrc drv", __func__,
-			hdr->addr2);
-		return 0;
-	}
-
-	// set filter here : add filter as you wish
-	//eg. ieee80211_is_data(fc) ieee80211_is_mgmt(fc)
-	//eg. ieee80211_is_assoc_req
-	if (ieee80211_is_deauth(fc)) {
-		status = IEEE80211_SKB_RXCB(rx->skb);
-		DBG_MAC("%s: status->flag:%d", __func__, status->flag);
-		print_hex_dump(KERN_DEBUG,
-			       "rx deauth frame: ", DUMP_PREFIX_NONE, 16, 1,
-			       rx->skb->data, rx->skb->len, false);
-	}
-
-	return 0;
-}
-
-#endif //#if NRC_DBG_PRINT_FRAME_RX
-
-#ifdef CONFIG_SUPPORT_MESH_ROUTING
 static int rx_h_mesh(struct nrc_trx_data *rx)
 {
 	struct ieee80211_mgmt *mgmt;
@@ -1691,11 +1734,9 @@ static int rx_h_mesh(struct nrc_trx_data *rx)
 	return 0;
 }
 
-#endif
-
 /**
  * nrc_mac_trx_init() - Initialize TRX data path
- *
+ * @nw: driver instance
  *
  * TODO:
  * Handlers are registered during compile time, not
@@ -1713,65 +1754,6 @@ void nrc_mac_trx_init(struct nrc *nw)
 		atomic_set(&hdev->credit.tx_pend[i], 0);
 	}
 }
-
-#ifdef CONFIG_NRC_HIF_DUMP_S1G_RXINFO
-
-/* S1G monitor mode */
-#define RXIF                                                       \
-	"-- RX Info (v:%d ok:%d crc:%d agg:%d ndp:%d mpdu_len:%d " \
-	"timestamp:%d fcs:%#x bw:%d ptype:%d format:%d rcpi:%d)"
-
-#define SIG1MF                                          \
-	"-- S1G1M (len:%d agg:%d ndp:%d rsp:%d mcs:%d " \
-	"coding:%d stbc:%d short_gi:%d)"
-
-#define SIGSHORTF                                         \
-	"-- S1GShort (len:%d id:%d agg:%d ndp:%d rsp:%d " \
-	"mcs:%d coding:%d stbc:%d short_gi:%d bw:%d ul_ind:%d)"
-
-static void nrc_dump_s1g_sig_rxinfo(struct sk_buff *skb)
-{
-	struct sigS1g *sig_s1g;
-	struct rxInfo *rxi;
-	bool s1g_1m_ppdu;
-
-	sig_s1g = (void *)(skb->data + sizeof(struct frame_hdr));
-	rxi = (void *)(sig_s1g + 1);
-
-	s1g_1m_ppdu =
-		rxi->bandwidth == WIM_BW_1M ||
-		(rxi->bandwidth == WIM_BW_2M && rxi->format == WIM_S1G_DUP_1M);
-
-	DBG_MAC(RXIF, rxi->valid, rxi->okay, rxi->error_crc, rxi->aggregation,
-		rxi->ndp_ind, rxi->mpdu_length, rxi->timestamp, rxi->fcs,
-		rxi->bandwidth, rxi->preamble_type, rxi->format, rxi->rcpi);
-
-	if (rxi->bandwidth == WIM_BW_1M ||
-	    (rxi->bandwidth == WIM_BW_2M && rxi->format == WIM_S1G_DUP_1M)) {
-		/* 1M or 1M dup (or workaround : 2M & 1M_DUP) */
-		DBG_MAC(SIG1MF, sig_s1g->flags.s1g1M.length,
-			sig_s1g->flags.s1g1M.aggregation,
-			sig_s1g->flags.s1g1M.ndp_ind,
-			sig_s1g->flags.s1g1M.response_ind,
-			sig_s1g->flags.s1g1M.mcs, sig_s1g->flags.s1g1M.coding,
-			sig_s1g->flags.s1g1M.stbc,
-			sig_s1g->flags.s1g1M.short_gi);
-	} else {
-		/* 2/4/8/16M */
-		DBG_MAC(SIGSHORTF, sig_s1g->flags.s1gShort.length,
-			sig_s1g->flags.s1gShort.id,
-			sig_s1g->flags.s1gShort.aggregation,
-			sig_s1g->flags.s1gShort.ndp_ind,
-			sig_s1g->flags.s1gShort.response_ind,
-			sig_s1g->flags.s1gShort.mcs,
-			sig_s1g->flags.s1gShort.coding,
-			sig_s1g->flags.s1gShort.stbc,
-			sig_s1g->flags.s1gShort.short_gi,
-			sig_s1g->flags.s1gShort.bandwidth,
-			sig_s1g->flags.s1gShort.uplink_ind);
-	}
-}
-#endif
 
 #define NRC_CHAN_700MHZ 0x0001
 #define NRC_CHAN_800MHZ 0x0002
@@ -1868,9 +1850,7 @@ static uint32_t nrc_ampdu_mon_get_ref_id(struct nrc *nw, struct sk_buff *skb)
 	struct rxInfo *rxi;
 	MON_STA_T *m_sta;
 
-	struct frame_hdr *fh;
 	struct ieee80211_hdr *mh;
-	fh = (void *)skb->data;
 	mh = (void *)(skb->data + nw->hdev->fw.info.rx_head_size -
 		      sizeof(struct hif));
 
@@ -1960,10 +1940,6 @@ static void nrc_add_rx_s1g_radiotap_header(struct nrc *nw, struct sk_buff *skb)
 	 * to the rssi value of the frame header.
 	 */
 	rxi->rcpi = (int8_t)fh->flags.rx.rssi;
-
-#ifdef CONFIG_NRC_HIF_DUMP_S1G_RXINFO
-	nrc_dump_s1g_sig_rxinfo(skb);
-#endif
 
 	s1g_1m_ppdu =
 		rxi->bandwidth == WIM_BW_1M ||
@@ -2161,71 +2137,12 @@ static int nrc_mac_s1g_monitor_rx(struct nrc *nw, struct sk_buff *skb)
 {
 	struct ieee80211_hw *hw = nw->hw;
 
-#if defined(NRC7291)
-	struct RxInfo *rx;
-
-	rx = RXINFO(skb->data() + RXVECTOR_SIG_SIZE);
-
-	if (rx->error_crc && !rx->ndp_ind) {
-		DBG_MAC("discard this frame because of error_crc");
-		/* Track FRAME SKB free (RX path - CRC error) */
-		NRC_SKB_TRACK_FREE(nw->hdev, skb, HIF_TYPE_FRAME, true, false);
-		return 0;
-	}
-#endif
-
 	if (nrc_mac_is_s1g(nw->hdev)) {
 		nrc_add_rx_s1g_radiotap_header(nw, skb);
-		ieee80211_iterate_active_netdev(hw, s1g_monitor_rx, skb);
+		nrc_iterate_active_netdev(hw, s1g_monitor_rx, skb);
 	}
 	/* Track FRAME SKB free (RX path - monitor mode) */
 	NRC_SKB_TRACK_FREE(nw->hdev, skb, HIF_TYPE_FRAME, true, false);
 
 	return 0;
 }
-
-/*
- * Explicit TX/RX handler arrays
- * These replace the linker section-based registration
- */
-
-/* TX handlers array */
-const struct nrc_trx_handler nrc_tx_handlers[] = {
-	{.handler = tx_h_sta_pm, .vif_types = BIT(NL80211_IFTYPE_STATION)},
-#if NRC_DBG_PRINT_FRAME_TX
-	{.handler = tx_h_debug_print, .vif_types = NL80211_IFTYPE_ALL},
-#endif
-	{.handler = tx_h_debug_state, .vif_types = NL80211_IFTYPE_ALL},
-	{.handler = tx_h_wfa_halow_filter, .vif_types = NL80211_IFTYPE_ALL},
-	{.handler = tx_h_frame_filter, .vif_types = NL80211_IFTYPE_ALL},
-	{.handler = tx_h_managed_p2p_intf_addr,
-	 .vif_types = NL80211_IFTYPE_ALL},
-	{.handler = tx_h_put_iv, .vif_types = NL80211_IFTYPE_ALL},
-	{.handler = tx_h_put_qos_control, .vif_types = NL80211_IFTYPE_ALL},
-	{.handler = tx_h_twt_assoc, .vif_types = NL80211_IFTYPE_ALL},
-	{.handler = tx_h_bss_max_idle_period, .vif_types = NL80211_IFTYPE_ALL},
-};
-const int nrc_tx_handlers_count = ARRAY_SIZE(nrc_tx_handlers);
-
-/* RX handlers array */
-const struct nrc_trx_handler nrc_rx_handlers[] = {
-	{.handler = rx_h_fixup_ps_poll_sp,
-	 .vif_types = BIT(NL80211_IFTYPE_STATION)},
-	{.handler = rx_h_vendor, .vif_types = NL80211_IFTYPE_ALL},
-	{.handler = rx_h_decrypt, .vif_types = NL80211_IFTYPE_ALL},
-	{.handler = rx_h_check_sn, .vif_types = NL80211_IFTYPE_ALL},
-#if defined(CONFIG_SUPPORT_IBSS)
-	{.handler = rx_h_ibss_get_bssid_tsf, .vif_types = NL80211_IFTYPE_ALL},
-#endif
-	{.handler = rx_h_action, .vif_types = NL80211_IFTYPE_ALL},
-	{.handler = rx_h_twt_assoc, .vif_types = NL80211_IFTYPE_ALL},
-	{.handler = rx_h_twt_monitor, .vif_types = NL80211_IFTYPE_ALL},
-#if NRC_DBG_PRINT_FRAME_RX
-	{.handler = rx_h_debug_print, .vif_types = NL80211_IFTYPE_ALL},
-#endif
-#ifdef CONFIG_SUPPORT_MESH_ROUTING
-	{.handler = rx_h_mesh, .vif_types = BIT(NL80211_IFTYPE_MESH_POINT)},
-#endif
-	{.handler = rx_h_bss_max_idle_period, .vif_types = NL80211_IFTYPE_ALL},
-};
-const int nrc_rx_handlers_count = ARRAY_SIZE(nrc_rx_handlers);

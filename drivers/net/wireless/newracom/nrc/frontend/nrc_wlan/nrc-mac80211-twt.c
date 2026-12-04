@@ -7,6 +7,7 @@
 
 /* Linux kernel headers */
 #include <linux/kernel.h>
+#include <linux/version.h>
 #include <linux/bitfield.h>
 
 /* Linux networking headers */
@@ -32,9 +33,12 @@
 #include "nrc-hal-core-interface.h"
 #include "nrc-wim-wlan.h"
 
-//#define DEBUG_ASSOC
+static void nrc_mac_add_twt_setup(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
+				  struct ieee80211_twt_setup *twt);
+static void nrc_mac_twt_teardown_request(struct ieee80211_hw *hw,
+					 struct ieee80211_sta *sta, u8 flowid);
 
-char *setup_cmd_to_str[] = {
+static char *setup_cmd_to_str[] = {
 	"REQUEST", "SUGGEST",	"DEMAND",  "GROUPING",
 	"ACCEPT",  "ALTERNATE", "DICTATE", "REJECT",
 };
@@ -77,6 +81,12 @@ static void twt_setup_assoc_info_save(struct nrc *nw, struct ieee80211_sta *sta,
 	struct nrc_sta *i_sta = to_i_sta(sta);
 	struct nrc_twt_flow *flow;
 
+	/* flowid comes from the air (0..7): only flow[0..MAX-1] exist */
+	if (flowid >= NRC_MAX_STA_TWT_AGRT) {
+		WARN_MAC("TWT: AssocReq flowid %u not supported, not answered",
+			 flowid);
+		return;
+	}
 	i_sta->twt.assoc_flowid = flowid + 1;
 	flow = &i_sta->twt.flow[flowid];
 
@@ -95,7 +105,7 @@ twt_setup_assoc_info_restore(struct nrc *nw, struct ieee80211_sta *sta,
 	int ret = -1;
 
 	flowid = i_sta->twt.assoc_flowid - 1;
-	if (flowid < 0) {
+	if (flowid < 0 || flowid >= NRC_MAX_STA_TWT_AGRT) {
 		ERR("No associated TWT");
 		goto done;
 	}
@@ -105,11 +115,8 @@ twt_setup_assoc_info_restore(struct nrc *nw, struct ieee80211_sta *sta,
 	memcpy(twt_ie, &flow->twt_ie,
 	       sizeof(struct ieee80211_twt_setup_assoc_ie));
 
-	/*
-	 * Do NOT clear assoc_flowid here. It is kept set so that
-	 * nrc_mac_rx_twt_teardown() can re-establish the TWT session
-	 * when the STA sends its cleanup Teardown after association.
-	 */
+	/* The TWT IE is now in the AssocResp: no setup pending any more */
+	i_sta->twt.assoc_flowid = 0;
 	ret = 0;
 
 done:
@@ -178,12 +185,12 @@ static void twt_setup_dump(struct nrc *nw, struct ieee80211_twt_setup *twt)
 	DBG_STATE("--------------------------------------");
 }
 
-void nrc_mac_tx_twt_setup(struct nrc *nw, struct ieee80211_sta *sta,
-			  struct ieee80211_twt_setup *twt)
+static void nrc_mac_tx_twt_setup(struct nrc *nw, struct ieee80211_sta *sta,
+				 struct ieee80211_twt_setup *twt)
 {
 	int len;
 	struct sk_buff *skb;
-	struct ieee80211_vif *vif = nw->vif[0]; /* TODO: support any vif */
+	struct ieee80211_vif *vif = to_i_sta(sta)->vif; /* the vif it came in on */
 	struct ieee80211_hw *hw = nw->hw;
 	struct ieee80211_mgmt *mgmt;
 	struct ieee80211_twt_setup *twt_setup;
@@ -191,17 +198,16 @@ void nrc_mac_tx_twt_setup(struct nrc *nw, struct ieee80211_sta *sta,
 	struct ieee80211_tx_control control = {
 		.sta = sta,
 	};
-#ifdef NRC_TWT_VENDOR_IE_ENABLE
 	struct ieee80211_twt_setup_vendor_ie *twt_vendor_ie;
 	struct nrc_twt_sched *twt_sched = nw->twt_sched;
-#endif
 	u8 *da, *sa, *bssid;
+
+	if (!vif)
+		return;
 
 	len = IEEE80211_MIN_ACTION_SIZE + 4 + 1 +
 	      sizeof(struct ieee80211_twt_params); /* setup + control + param */
-#ifdef NRC_TWT_VENDOR_IE_ENABLE
 	len += sizeof(struct ieee80211_twt_setup_vendor_ie);
-#endif
 	skb = dev_alloc_skb(hw->extra_tx_headroom + len);
 	if (!skb)
 		return;
@@ -230,11 +236,9 @@ void nrc_mac_tx_twt_setup(struct nrc *nw, struct ieee80211_sta *sta,
 	twt_setup = (void *)mgmt->u.action.u.chan_switch.variable;
 	memcpy(twt_setup, twt,
 	       sizeof(*twt_setup) + sizeof(struct ieee80211_twt_params));
-#ifdef NRC_TWT_VENDOR_IE_ENABLE
 	twt_vendor_ie = (void *)twt_setup + sizeof(*twt_setup) +
 			sizeof(struct ieee80211_twt_params);
 	twt_vendor_ie_fill(twt_vendor_ie, twt_sched->sp);
-#endif
 
 	skb_set_queue_mapping(skb, IEEE80211_AC_VO);
 
@@ -274,10 +278,8 @@ void nrc_mac_rx_twt_teardown(struct nrc *nw, struct ieee80211_sta *sta,
 			     struct ieee80211_mgmt *mgmt)
 {
 	struct nrc_twt_sched *twt_sched = nw->twt_sched;
-	struct nrc_sta *i_sta = to_i_sta(sta);
 	//u8 flowid = mgmt->u.action.u.s1g.variable[0];
 	u8 flowid = mgmt->u.action.u.chan_switch.variable[0];
-	bool was_active;
 
 	if (!twt_sched)
 		return;
@@ -295,67 +297,63 @@ void nrc_mac_rx_twt_teardown(struct nrc *nw, struct ieee80211_sta *sta,
 	}
 
 	/*
-	 * Check if this flowid has an active scheduler entry before deleting.
-	 * The STA sends a Teardown frame as session cleanup after association,
-	 * then expects the TWT session (negotiated via S1G Action frame) to
-	 * persist. We re-establish the entry using the same flow parameters
-	 * so that TWT SPs continue to fire.
-	 *
-	 * Note: nrc_twt_sched_entry_del() clears flowid_mask but does NOT
-	 * zero flow->id/mantissa/exp/duration, so re-add can reuse them.
+	 * The STA sends Teardown when it ends the agreement or rejects the
+	 * AssocResp TWT values (STA FW lmac_twt_parse_setup_ie/lmac_twt_stop),
+	 * so the AP always drops the flow.
 	 */
-	was_active = !!(i_sta->twt.flowid_mask & BIT(flowid));
-
 	nrc_mac_twt_teardown_request(nw->hw, sta, flowid);
-
-	if (was_active) {
-		struct nrc_twt_flow *flow = &i_sta->twt.flow[flowid];
-
-		DBG_STATE("TWT: re-establishing flowid=%u for %pM after STA cleanup teardown",
-			  flowid, sta->addr);
-		if (nrc_twt_sched_entry_add(nw, i_sta, flow) < 0) {
-			/*
-			 * Allocation failed (GFP_ATOMIC under memory pressure)
-			 * or no free scheduler slot.  The AP scheduler has no
-			 * entry for this flow while the STA still considers the
-			 * TWT session active.  The STA will not receive TWT SPs
-			 * and must re-negotiate the session.
-			 */
-			WARN_MAC("TWT: re-establish failed for flowid=%u sta=%pM",
-				 flowid, sta->addr);
-		}
-		i_sta->twt.assoc_flowid = 0;
-	}
 }
 
 void nrc_mac_rx_twt_setup_assoc_req(struct nrc *nw, struct ieee80211_sta *sta,
 				    struct ieee80211_mgmt *mgmt, size_t len)
 {
 	u8 *ies = mgmt->u.assoc_req.variable;
-	size_t ies_len = len - (ies - (u8 *)mgmt);
+	size_t ies_len;
+	/* control + one individual TWT parameter set, written back below */
+	const size_t twt_len = 1 + sizeof(struct ieee80211_twt_params);
 	const struct element *elem;
+	const struct ieee80211_twt_setup_assoc_ie *assoc_ie;
 	struct ieee80211_twt_setup *twt;
-	struct ieee80211_twt_setup_ie *twt_ie;
 	struct ieee80211_twt_params *twt_agrt;
+	/* a setup frame built from the element: no pointer is derived from the
+	 * bytes before it (the IE header and params are the only valid bytes) */
+	u8 twt_frame[sizeof(struct ieee80211_twt_setup) +
+		     sizeof(struct ieee80211_twt_params)];
 
 	bool in_prog;
 
-#ifdef DEBUG_ASSOC
-	print_hex_dump(KERN_DEBUG, "assoc req ie: ", DUMP_PREFIX_NONE, 16, 1,
-		       ies, ies_len, true);
-#endif
+	/* No STA, or a frame shorter than the fixed Assoc Request part */
+	if (!sta || len < (size_t)(ies - (u8 *)mgmt))
+		goto done;
+	ies_len = len - (ies - (u8 *)mgmt);
 
 	elem = cfg80211_find_elem(WLAN_EID_S1G_TWT, ies, ies_len);
-	if (elem == NULL) {
+	if (elem == NULL ||
+	    elem->datalen < sizeof(struct ieee80211_twt_setup_assoc_ie)) {
 		goto done;
 	}
-	twt_ie = (void *)elem->data;
+	/* The element fits in ies_len; its body must hold what is read */
+	if (elem->datalen < twt_len) {
+		atomic_inc(&nw->drops.twt_ie_short);
+		if (net_ratelimit())
+			ERR("TWT IE too short (%u < %zu), ignored",
+			    elem->datalen, twt_len);
+		goto done;
+	}
+	assoc_ie = (const void *)elem->data;
 
 	DBG_STATE("TWT IE FOUND in Assoc Req");
 
-	twt = (struct ieee80211_twt_setup
-		       *)((u8 *)twt_ie -
-			  3); /* dialog_token, element_id, length... dirty hack */
+	/* assoc_ie points at the element body (control + params), validated above
+	 * to hold a full parameter set; copy it into a local setup frame rather
+	 * than casting to the bytes before the element */
+	twt = (struct ieee80211_twt_setup *)twt_frame;
+	memset(twt, 0, sizeof(twt_frame));
+	twt->element_id = WLAN_EID_S1G_TWT;
+	twt->length = sizeof(struct ieee80211_twt_setup_assoc_ie);
+	twt->control = assoc_ie->control;
+	memcpy(twt->params, &assoc_ie->params,
+	       sizeof(struct ieee80211_twt_params));
 	twt_agrt = (void *)twt->params;
 
 	twt_setup_dump(nw, twt);
@@ -367,14 +365,12 @@ void nrc_mac_rx_twt_setup_assoc_req(struct nrc *nw, struct ieee80211_sta *sta,
 	}
 
 	/*
-	 * Only save TWT params for embedding in AssocResp. Do NOT add to the
-	 * TWT scheduler here. The STA will follow up with a TWT Teardown and
-	 * then a TWT Setup Action frame to establish the actual session.
-	 * Adding to the scheduler prematurely causes an Alloc→Delete race
-	 * because the STA's Teardown Action frame arrives ~29ms after
-	 * association and would immediately delete the entry.
+	 * Answer the request here: the AssocResp TWT IE must carry the setup
+	 * command (ACCEPT/DICTATE/REJECT) and the target wake time, or the STA
+	 * FW cannot parse it and no agreement is made.
 	 */
 	twt_agrt->req_type &= cpu_to_le16(~IEEE80211_TWT_REQTYPE_REQUEST);
+	nrc_mac_add_twt_setup(nw->hw, sta, twt);
 
 	twt_setup_assoc_info_save(nw, sta, twt);
 
@@ -387,39 +383,26 @@ void nrc_mac_rx_twt_setup_assoc_resp(struct nrc *nw, struct ieee80211_sta *sta,
 	int ret;
 	u8 *assoc_ie;
 	struct ieee80211_twt_setup_assoc_ie twt_ie;
-#ifdef NRC_TWT_VENDOR_IE_ENABLE
 	struct ieee80211_twt_setup_vendor_ie *twt_vendor_ie;
 	struct nrc_twt_sched *twt_sched = nw->twt_sched;
-#endif
-
-#ifdef DEBUG_ASSOC /* dump assoc resp */
-	struct ieee80211_mgmt *mgmt = (void *)skb->data;
-	size_t len = skb->len;
-	u8 *ies = mgmt->u.assoc_resp.variable;
-	size_t ies_len = len - (ies - (u8 *)mgmt);
-	u16 aid = le16_to_cpu(mgmt->u.assoc_resp.aid);
-	u16 status_code = le16_to_cpu(mgmt->u.assoc_resp.status_code);
-
-	DBG_ST("ASSOC RESP AID: %d, status: %d",
-	       (u16)(aid & ~(BIT(15) | BIT(14))), status_code);
-	print_hex_dump(KERN_DEBUG, "assoc resp ie: ", DUMP_PREFIX_NONE, 16, 1,
-		       ies, ies_len, true);
-#endif
 
 	ret = twt_setup_assoc_info_restore(nw, sta, &twt_ie);
 	if (ret == 0) {
+		size_t room = 2 + sizeof(struct ieee80211_twt_setup_assoc_ie) +
+			      sizeof(struct ieee80211_twt_setup_vendor_ie);
+		if (skb_tailroom(skb) < room) {
+			ERR("TWT IE not added: no tailroom in assoc resp");
+			return;
+		}
 		DBG_STATE("TWT IE Set in Assoc Resp");
-		assoc_ie = ieee80211_append_ie(
-			skb, WLAN_EID_S1G_TWT,
-			sizeof(struct ieee80211_twt_setup_assoc_ie));
+		assoc_ie = nrc_append_ie(skb, WLAN_EID_S1G_TWT,
+					 sizeof(struct ieee80211_twt_setup_assoc_ie));
 		memcpy(assoc_ie, &twt_ie,
 		       sizeof(struct ieee80211_twt_setup_assoc_ie));
-#ifdef NRC_TWT_VENDOR_IE_ENABLE
 		skb_put(skb, sizeof(struct ieee80211_twt_setup_vendor_ie));
 		twt_vendor_ie = (void *)assoc_ie +
 				sizeof(struct ieee80211_twt_setup_assoc_ie);
 		twt_vendor_ie_fill(twt_vendor_ie, twt_sched->sp);
-#endif
 	}
 }
 
@@ -506,8 +489,8 @@ done:
 	return ret;
 }
 
-void nrc_mac_add_twt_setup(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
-			   struct ieee80211_twt_setup *twt)
+static void nrc_mac_add_twt_setup(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
+				  struct ieee80211_twt_setup *twt)
 {
 	struct ieee80211_twt_params *twt_agrt = (void *)twt->params;
 	enum ieee80211_twt_setup_cmd ret_setup_cmd = TWT_SETUP_CMD_REJECT;
@@ -571,8 +554,8 @@ out:
 					       IEEE80211_TWT_REQTYPE_SETUP_CMD);
 }
 
-void nrc_mac_twt_teardown_request(struct ieee80211_hw *hw,
-				  struct ieee80211_sta *sta, u8 flowid)
+static void nrc_mac_twt_teardown_request(struct ieee80211_hw *hw,
+					 struct ieee80211_sta *sta, u8 flowid)
 {
 	struct nrc *nw = hw->priv;
 	struct nrc_sta *i_sta = to_i_sta(sta);
@@ -666,10 +649,10 @@ static ssize_t nrc_mac_twt_info_read(struct file *file, char __user *user_buf,
 	}
 
 	m += scnprintf(text + m, text_size - m, "Num:%u\n", twt_sched->num);
-	get_time_str_from_usec(twt_sched->sp, buf, sizeof(buf));
+	nrc_get_time_str_from_usec(twt_sched->sp, buf, sizeof(buf));
 	m += scnprintf(text + m, text_size - m, "Period:%llu usec (%s)\n",
 		       twt_sched->sp, buf);
-	get_time_str_from_usec(twt_sched->interval, buf, sizeof(buf));
+	nrc_get_time_str_from_usec(twt_sched->interval, buf, sizeof(buf));
 	m += scnprintf(text + m, text_size - m, "Interval:%llu usec(%s)\n",
 		       twt_sched->interval, buf);
 	m += scnprintf(text + m, text_size - m, "Mantissa: %u\n",
@@ -702,6 +685,7 @@ static ssize_t nrc_mac_twt_schedule_read(struct file *file,
 
 	char *text;
 	int m, ret, text_size = 256;
+	u64 tsf;
 
 	if (*ppos != 0) {
 		return 0;
@@ -724,8 +708,14 @@ static ssize_t nrc_mac_twt_schedule_read(struct file *file,
 		goto unlock;
 	}
 
-	m += scnprintf(text + m, text_size - m, "Current TSF: %llu\n",
-		       nrc_wim_wlan_get_tsf(nw->vif[0]));
+	/* Print the TSF only when the firmware returned a complete one */
+	ret = nrc_wim_wlan_get_tsf(nw->vif[0], &tsf);
+	if (ret)
+		m += scnprintf(text + m, text_size - m,
+			       "Current TSF: unavailable (%d)\n", ret);
+	else
+		m += scnprintf(text + m, text_size - m, "Current TSF: %llu\n",
+			       tsf);
 
 	m += scnprintf(text + m, text_size - m, "Count : %llu\n",
 		       twt_sched->sched_count);

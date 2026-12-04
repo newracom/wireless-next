@@ -30,29 +30,18 @@
 #include "nrc-mcp-init.h"
 #include "nrc-mcp-params.h"
 
-static char *fw_name = NRC_DEFAULT_FW_NAME;
-module_param(fw_name, charp, 0444);
-MODULE_PARM_DESC(fw_name, "Firmware file name");
+/*
+ * Module parameters fw_name and bd_name (nrc-mcp-module.c); NULL when not given
+ * (always in LAYERS=1, where nrc.ko has one fw_name and bd_name)
+ */
+char *nrc_mcp_fw_name;
+char *nrc_mcp_bd_name;
 
-static char *bd_name = NRC_DEFAULT_BD_NAME;
-module_param(bd_name, charp, 0600);
-MODULE_PARM_DESC(bd_name, "Board Data file name");
-
-bool mcp_priority = false;
+static bool mcp_priority;
 module_param(mcp_priority, bool, 0644);
 MODULE_PARM_DESC(
 	mcp_priority,
 	"Enable MCP priority: suspend WLAN TX when MCP is transmitting (default: false)");
-
-/* Debug level: 0=ERR, 1=WARN, 2=INFO, 3=DBG */
-int nrc_debug_level = DEFAULT_NRC_DBG_LEVEL;
-module_param_named(debug_level, nrc_debug_level, int, 0600);
-MODULE_PARM_DESC(debug_level, "Debug level (0=ERR, 1=WARN, 2=INFO, 3=DBG)");
-
-/* Debug mask: bitmask for categories */
-unsigned long nrc_debug_mask = DEFAULT_NRC_DBG_MASK;
-module_param_named(debug_mask, nrc_debug_mask, ulong, 0600);
-MODULE_PARM_DESC(debug_mask, "Debug category mask (BASIC=0x1, HIF=0x2, WIM=0x4, TX=0x8, RX=0x10, MAC=0x20, CAPI=0x40, PS=0x80, STATS=0x100, STATE=0x200, BD=0x400, FW=0x800, AMPDU=0x1000, CREDIT=0x2000, SLOT=0x4000, BUS=0x8000, ALL=0xFFFFFFFF)");
 
 /* ===========================================================================
  * Parameter Synchronization Functions
@@ -68,46 +57,45 @@ MODULE_PARM_DESC(debug_mask, "Debug category mask (BASIC=0x1, HIF=0x2, WIM=0x4, 
  */
 void nrc_mcp_sync_params(struct mcp_priv *mcp)
 {
-	struct nrc_params *params = mcp->params;
+	struct nrc_params *params;
+	bool fw_set = false;
 
 	if (!mcp || !mcp->params) {
 		ERR("Invalid mcp structure for parameter synchronization");
 		return;
 	}
+	params = mcp->params;
 
 	/* Set fw_name only if not already set by first frontend */
 	if (!params->fw_name) {
-		if (fw_name) {
-			params->fw_name = kstrdup(fw_name, GFP_KERNEL);
-			if (!params->fw_name) {
-				ERR("Failed to allocate memory for fw_name");
-				return;
-			}
+		params->fw_name = kstrdup(nrc_mcp_fw_name ?: NRC_DEFAULT_FW_NAME, GFP_KERNEL);
+		if (!params->fw_name) {
+			ERR("Failed to allocate memory for fw_name");
+			return;
 		}
-	} else if (fw_name && strcmp(fw_name, params->fw_name) != 0) {
+		fw_set = true;
+	} else if (nrc_mcp_fw_name && strcmp(nrc_mcp_fw_name, params->fw_name) != 0) {
 		WRN(
 			"MCP fw_name ('%s') differs from first frontend ('%s') - using first frontend's FW",
-			fw_name, params->fw_name);
+			nrc_mcp_fw_name, params->fw_name);
 	}
 
 	/* Set bd_name only if not already set by first frontend */
 	if (!params->bd_name) {
-		if (bd_name) {
-			params->bd_name = kstrdup(bd_name, GFP_KERNEL);
-			if (!params->bd_name) {
-				ERR("Failed to allocate memory for bd_name");
-				/* Clean up fw_name if bd_name allocation fails */
-				if (params->fw_name) {
-					kfree(params->fw_name);
-					params->fw_name = NULL;
-				}
-				return;
+		params->bd_name = kstrdup(nrc_mcp_bd_name ?: NRC_DEFAULT_BD_NAME, GFP_KERNEL);
+		if (!params->bd_name) {
+			ERR("Failed to allocate memory for bd_name");
+			/* Undo the fw_name set here, not the first frontend's */
+			if (fw_set) {
+				kfree(params->fw_name);
+				params->fw_name = NULL;
 			}
+			return;
 		}
-	} else if (bd_name && strcmp(bd_name, params->bd_name) != 0) {
+	} else if (nrc_mcp_bd_name && strcmp(nrc_mcp_bd_name, params->bd_name) != 0) {
 		WRN(
 			"MCP bd_name ('%s') differs from first frontend ('%s') - using first frontend's BD",
-			bd_name, params->bd_name);
+			nrc_mcp_bd_name, params->bd_name);
 	}
 
 	/* MCP priority can be set independently */

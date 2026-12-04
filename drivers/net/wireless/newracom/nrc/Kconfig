@@ -6,6 +6,7 @@
 config NRC7394
 	tristate "Newracom NRC7394 802.11ah HaLow driver (modular)"
 	depends on MAC80211 && SPI && FW_LOADER
+	select WANT_DEV_COREDUMP
 	help
 	  Enable support for Newracom NRC7394 Wi-Fi HaLow (802.11ah)
 	  chipset using a modular three-layer architecture:
@@ -20,6 +21,28 @@ config NRC7394
 
 if NRC7394
 
+config NRC7394_MCP
+	tristate "NRC7394 MCP Frontend (nrc_mcp.ko)"
+	depends on NRC7394
+	default y
+	help
+	  Optional MCP frontend layer.
+	  This provides specialized management interface for ESL.
+
+	  Only enable if you need MCP functionality.
+	  If unsure, say Y.
+
+config NRC7394_WLAN_EXT
+	tristate "NRC7394 WLAN extension (nrc_wlan_ext.ko)"
+	depends on NRC7394
+	default y
+	help
+	  Sub-module of the WLAN frontend (nrc_wlan.ko) holding its private
+	  generic netlink interface (family NRC-NL-FAM) used by the Newracom
+	  user tools. It is loaded after nrc_wlan.ko and removed before it.
+
+	  If unsure, say Y.
+
 config NRC7394_DEBUG
 	bool "Enable debug support"
 	depends on NRC7394
@@ -31,15 +54,28 @@ config NRC7394_DEBUG
 	  Enable this for development and debugging.
 	  If unsure, say N.
 
-config NRC7394_MCP
-	tristate "NRC7394 MCP Frontend (nrc_mcp.ko)"
+config NRC7394_IBSS
+	bool "IBSS (ad-hoc) mode"
+	depends on NRC7394
+	default n
+	help
+	  Add IBSS (ad-hoc) interface support: stations form a network
+	  among themselves without an AP and take turns sending beacons.
+	  The firmware must be built with its CONFIG_SUPPORT_IBSS=y option
+	  as well; the default firmware does not include IBSS.
+
+	  If unsure, say N.
+
+config NRC7394_IW_TXPOWER
+	bool "TX power set by iw/iwconfig"
 	depends on NRC7394
 	default y
 	help
-	  Optional MCP frontend layer.
-	  This provides specialized management interface for ESL.
+	  Pass the TX power that mac80211 reports (iw ... set txpower,
+	  iwconfig ... txpower) to the firmware. When disabled, iw and
+	  iwconfig TX power requests are ignored and the TX power comes from
+	  the board data and the driver's own configuration only.
 
-	  Only enable if you need MCP functionality.
 	  If unsure, say Y.
 
 endif # NRC7394

@@ -10,9 +10,13 @@
 
 #include <linux/skbuff.h>
 
-/* HIF header checksum calculation: XOR of type and length bytes */
+/* HIF header checksum calculation: XOR of type and length bytes.
+ * The common nrc-hif.h keeps an identical definition for the frontend;
+ * guard against including both. */
+#ifndef HIF_HEADER_CALC_CHECKSUM
 #define HIF_HEADER_CALC_CHECKSUM(type, length) \
 	((uint8_t)((type) ^ ((length) & 0xFF) ^ (((length) >> 8) & 0xFF)))
+#endif
 
 /* Forward declarations */
 struct nrc_hif_device;
@@ -31,12 +35,11 @@ void nrc_hif_free_skb(struct nrc_hif_device *hdev, struct sk_buff *skb);
 /* HAL Operations Functions (not direct HIF ops) */
 int nrc_hal_start(void);
 int nrc_hal_stop(struct nrc_hif_device *hdev);
-void nrc_hal_debug_send(struct sk_buff *skb);
+int nrc_hal_claim_wake_line(struct nrc_hif_device *hdev);
 
 /* HIF Queue Management Functions */
-int skb_change_ac(struct nrc_hif_device *hdev, struct sk_buff *skb, uint8_t ac);
-int hif_enqueue_skb(struct nrc_hif_device *hdev, struct sk_buff *skb);
-int hif_enqueue_mcp_skb(struct nrc_hif_device *hdev, struct sk_buff *skb);
+int nrc_hif_enqueue_skb(struct nrc_hif_device *hdev, struct sk_buff *skb);
+int nrc_hif_enqueue_mcp_skb(struct nrc_hif_device *hdev, struct sk_buff *skb);
 
 /* WLAN frontend transmit function */
 int nrc_xmit_wlan_frame(s8 vif_index, u16 aid, struct sk_buff *skb);

@@ -17,13 +17,11 @@ struct nrc_debug;
 
 /**
  * struct mcp_priv - MCP (Modular Control Protocol) device structure
- * @dev: Device pointer
  * @hdev: HIF device pointer for hardware interface
  * @params: MCP-specific parameters
  * @debug: Debug configuration
  */
 struct mcp_priv {
-	struct device *dev;
 	struct nrc_hif_device *hdev;
 
 	/* nrc_hif_device-specific shared parameters */
