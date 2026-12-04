@@ -20,6 +20,9 @@
 /* Local module headers */
 #include "nrc-stats.h"
 #include "nrc-radiotap.h"
+#include "nrc-wim-types.h"
+#include "nrc-hal-core-interface.h"
+#include "nrc-wlan-ext.h"
 
 //#define TRACE printk("%s %d\n", __func__, __LINE__)
 
@@ -34,7 +37,7 @@ struct moving_average {
 	uint8_t arr[];
 };
 
-struct stats_channel_noise channel_noise_info[MAX_CHANNEL_NUM];
+static struct stats_channel_noise channel_noise_info[MAX_CHANNEL_NUM];
 static uint8_t state_channel_num = 0;
 
 static spinlock_t state_lock;
@@ -58,12 +61,6 @@ moving_average_init(int size, int count,
 	ma->early = 1;
 
 	return ma;
-}
-
-static void moving_average_deinit(struct moving_average *handle)
-{
-	/* Reachable with NULL when the matching init failed; kfree() copes */
-	kfree(handle);
 }
 
 static void moving_average_update(struct moving_average *ma, void *arg)
@@ -95,12 +92,6 @@ static int moving_average_compute(struct moving_average *ma)
 		return 0;
 	}
 	return ma->compute(ma->arr, ma->index, ma->count, ma->early);
-}
-
-static struct moving_average *snr_h;
-static struct moving_average *nrc_stats_snr_get(void)
-{
-	return snr_h;
 }
 
 static int snr_compute(void *arr_t, int index, int count, bool early)
@@ -142,51 +133,6 @@ static int snr_compute(void *arr_t, int index, int count, bool early)
 	return sum / (count - 2);
 }
 
-int nrc_stats_snr_init(int count)
-{
-	struct moving_average *h;
-
-	h = moving_average_init(sizeof(uint8_t), count, snr_compute);
-	if (!h)
-		return -1;
-	snr_h = h;
-
-	return 0;
-}
-
-void nrc_stats_snr_deinit(void)
-{
-	struct moving_average *h = nrc_stats_snr_get();
-
-	/* Clear the handle first: nrc_stats_snr() only guards against NULL */
-	snr_h = NULL;
-	moving_average_deinit(h);
-}
-
-void nrc_stats_snr_update(uint8_t snr)
-{
-	struct moving_average *h = nrc_stats_snr_get();
-
-	moving_average_update(h, &snr);
-}
-
-int nrc_stats_snr(void)
-{
-	struct moving_average *h = nrc_stats_snr_get();
-	int snr = 1234567890;
-
-	if (h)
-		snr = moving_average_compute(h);
-
-	return snr;
-}
-
-static struct moving_average *rssi_h;
-static struct moving_average *nrc_stats_rssi_get(void)
-{
-	return rssi_h;
-}
-
 static int rssi_compute(void *arr_t, int index, int count, bool early)
 {
 	int i;
@@ -226,63 +172,8 @@ static int rssi_compute(void *arr_t, int index, int count, bool early)
 	return sum / (count - 2);
 }
 
-int nrc_stats_rssi_init(int count)
-{
-	struct moving_average *h;
-
-	h = moving_average_init(sizeof(int8_t), count, rssi_compute);
-	if (!h)
-		return -1;
-	rssi_h = h;
-
-	return 0;
-}
-
-void nrc_stats_rssi_deinit(void)
-{
-	struct moving_average *h = nrc_stats_rssi_get();
-
-	/* Clear the handle first: nrc_stats_rssi() only guards against NULL */
-	rssi_h = NULL;
-	moving_average_deinit(h);
-}
-
-void nrc_stats_rssi_update(int8_t rssi)
-{
-	struct moving_average *h = nrc_stats_rssi_get();
-
-	moving_average_update(h, &rssi);
-}
-
-int nrc_stats_rssi(void)
-{
-	struct moving_average *h = nrc_stats_rssi_get();
-	int rssi = 1234567890;
-
-	if (h)
-		rssi = moving_average_compute(h);
-
-	return rssi;
-}
-
 uint32_t nrc_stats_metric(uint8_t *macaddr)
 {
-	struct stats_sta *cur, *next;
-	int rssi = 0;
-
-	if (!macaddr)
-		return nrc_stats_calc_metric();
-
-	spin_lock(&state_lock);
-	list_for_each_entry_safe(cur, next, &state_head, list)
-	{
-		if (memcmp(cur->macaddr, macaddr, 6) == 0) {
-			rssi = moving_average_compute(cur->rssi);
-			break;
-		}
-	}
-	spin_unlock(&state_lock);
-
 	return nrc_stats_calc_metric();
 }
 
@@ -310,7 +201,6 @@ static void nrc_stats_snr_update2(struct moving_average *h, uint8_t snr)
 	moving_average_update(h, &snr);
 }
 
-#ifdef CONFIG_SUPPORT_MESH_ROUTING
 #define MESH_PATH_RSSI_THRESHOLD (-90)
 static int mesh_rssi_threshold = MESH_PATH_RSSI_THRESHOLD;
 int nrc_stats_set_mesh_rssi_threshold(int rssi)
@@ -322,16 +212,15 @@ int nrc_stats_set_mesh_rssi_threshold(int rssi)
 	mesh_rssi_threshold = rssi;
 	return 0;
 }
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_stats_set_mesh_rssi_threshold);
 
 int nrc_stats_get_mesh_rssi_threshold(void)
 {
 	return mesh_rssi_threshold;
 }
-#endif
 
 /* Must larger than 0 and lower than STA_SLOW_THRESHOLD(6000).
- * Codel parameters get more TX delays in this condition.
- * Ref: https://newracom.atlassian.net/browse/MACSW-4 */
+ * Codel parameters get more TX delays in this condition. */
 #define METRIC_DEFAULT (5000)
 
 /* Worthless to calculate RSSI which is lower than -120 */
@@ -345,16 +234,120 @@ static struct nrc_tx_stats nrc_tx_stats_t = {
 	0,
 };
 
-void nrc_stats_update_tx_stats(struct nrc_tx_stats *tx_stats)
+/* Rows and columns of the throughput tables in nrc_stats_calc_metric() */
+#define NRC_TP_BW_NUM	3	/* 1, 2, 4 MHz */
+#define NRC_TP_MCS_NUM	11	/* MCS 0-10 */
+
+/*
+ * nrc_stats_update_tx_stats - Store the FW TX rate used by
+ * nrc_stats_calc_metric(). A rate outside its tables (e.g. 8 MHz) is ignored
+ * and the last stored rate is kept, so the table index stays in range for
+ * every caller.
+ */
+static void nrc_stats_update_tx_stats(struct nrc_tx_stats *tx_stats)
 {
+	if (tx_stats->bw >= NRC_TP_BW_NUM || tx_stats->mcs >= NRC_TP_MCS_NUM) {
+		/* Once: expected throughput keeps the last stored rate */
+		static bool warned;
+
+		if (!warned) {
+			warned = true;
+			WARN_MAC("tx stats out of table (mcs:%u bw:%u), expected throughput not updated",
+				 tx_stats->mcs, tx_stats->bw);
+		}
+		return;
+	}
 	nrc_tx_stats_t.mcs = tx_stats->mcs;
 	nrc_tx_stats_t.bw = tx_stats->bw;
 	nrc_tx_stats_t.gi = tx_stats->gi;
 }
 
+/* one GET_TX_STATS at a time: WIM keeps one response slot per command */
+static DEFINE_MUTEX(tx_stats_mtx);
+
+/*
+ * nrc_stats_fetch_tx_stats - Ask FW for its current TX rate and store it.
+ * Synchronous WIM request: may sleep. Returns 0 or a negative errno.
+ */
+int nrc_stats_fetch_tx_stats(void)
+{
+	struct sk_buff *skb_resp;
+	struct wim *wim;
+	struct nrc_tx_stats *tx_stats;
+	int ret;
+
+	mutex_lock(&tx_stats_mtx);
+	ret = nrc_hal_ops_wim_send_cmd_sync(WIM_CMD_GET_TX_STATS,
+					    WIM_RESP_TIMEOUT * 30, &skb_resp);
+	if (ret)
+		goto out;
+
+	wim = (struct wim *)skb_resp->data;
+	if (skb_resp->len < sizeof(*wim) + sizeof(struct wim_tlv) +
+				    sizeof(*tx_stats)) {
+		ERR("GET_TX_STATS response too short (%u bytes)", skb_resp->len);
+		ret = -EINVAL;
+	} else {
+		tx_stats = (struct nrc_tx_stats *)((struct wim_tlv *)(wim + 1))->v;
+		/* "mcs:" INFO line is counted by tests/10-module-smoke.sh */
+		INFO("mcs:%d bw:%d gi:%d", tx_stats->mcs, tx_stats->bw,
+		     tx_stats->gi);
+		nrc_stats_update_tx_stats(tx_stats);
+	}
+	/* Track WIM response SKB free with parsed cmd/event */
+	NRC_SKB_TRACK_WIM_FREE(nrc_hal_core_get_hdev(), skb_resp, wim->cmd,
+			       wim->event, true, false);
+out:
+	mutex_unlock(&tx_stats_mtx);
+	return ret;
+}
+
+static void nrc_stats_tx_stats_work(struct work_struct *work)
+{
+	nrc_stats_fetch_tx_stats();
+}
+
+static DECLARE_WORK(tx_stats_work, nrc_stats_tx_stats_work);
+static bool tx_stats_refresh_on;
+static unsigned long tx_stats_refresh_last;
+
+#define NRC_TX_STATS_REFRESH_MS 1000
+
+/*
+ * nrc_stats_refresh_tx_stats - Non-blocking FW TX rate refresh for atomic /
+ * RCU callers (mac80211 get_expected_throughput runs under rcu_read_lock in
+ * mesh HWMP), at most once per NRC_TX_STATS_REFRESH_MS and only while the
+ * device is started. Unbound queue: the WIM response wait (up to 3 s) must not
+ * hold a per-CPU system worker.
+ */
+void nrc_stats_refresh_tx_stats(void)
+{
+	unsigned long now = jiffies;
+
+	/* Unsigned age stays right from boot and after a long idle */
+	if (!READ_ONCE(tx_stats_refresh_on) ||
+	    now - READ_ONCE(tx_stats_refresh_last) <
+		    msecs_to_jiffies(NRC_TX_STATS_REFRESH_MS))
+		return;
+	WRITE_ONCE(tx_stats_refresh_last, now);
+	queue_work(system_unbound_wq, &tx_stats_work);
+}
+
+/**
+ * nrc_stats_refresh_tx_stats_enable - Allow or stop the background refresh
+ * @on: true at start/resume; false at stop/suspend/unregister, which also
+ *	waits for a refresh in progress, so no WIM follows the call
+ */
+void nrc_stats_refresh_tx_stats_enable(bool on)
+{
+	WRITE_ONCE(tx_stats_refresh_on, on);
+	if (!on)
+		cancel_work_sync(&tx_stats_work);
+}
+
 uint32_t nrc_stats_calc_metric(void)
 {
-	uint32_t halow_tp_lgi[3][11] = {
+	uint32_t halow_tp_lgi[NRC_TP_BW_NUM][NRC_TP_MCS_NUM] = {
 		//upto 64 QAM
 		{300, 600, 900, 1200, 1800, 2400, 2700, 3000, 0, 0,
 		 150}, //1MHz, Long Guard Interval
@@ -364,7 +357,7 @@ uint32_t nrc_stats_calc_metric(void)
 		 0}, //4MHz, Long Guard Interval
 	};
 
-	uint32_t halow_tp_sgi[3][11] = {
+	uint32_t halow_tp_sgi[NRC_TP_BW_NUM][NRC_TP_MCS_NUM] = {
 		//upto 64 QAM
 		{330, 670, 1000, 1300, 2000, 2670, 3000, 3340, 0, 0,
 		 170}, // 1MHz, Short Guard Interval
@@ -422,7 +415,8 @@ void nrc_stats_deinit(void)
 	nrc_stats_channel_noise_reset();
 }
 
-int nrc_stats_update(uint8_t *macaddr, int8_t snr, int8_t rssi)
+int nrc_stats_update(uint8_t *macaddr, int8_t snr, int8_t rssi,
+		     uint8_t mcs, uint8_t bw)
 {
 	struct stats_sta *cur, *next;
 
@@ -432,9 +426,34 @@ int nrc_stats_update(uint8_t *macaddr, int8_t snr, int8_t rssi)
 		if (memcmp(cur->macaddr, macaddr, 6) == 0) {
 			nrc_stats_rssi_update2(cur->rssi, rssi);
 			nrc_stats_snr_update2(cur->snr, snr);
+			if (mcs != 0xff) {
+				cur->mcs = mcs;
+				cur->bw = bw;
+			}
 			spin_unlock(&state_lock);
 			return 0;
 		}
+	}
+	spin_unlock(&state_lock);
+
+	return 0;
+}
+
+/* One line per station: the modulation we last heard it transmit at. Rows
+ * whose station has not been heard yet are skipped rather than reported as
+ * MCS 0, which would read as a real (and very poor) link.
+ */
+int nrc_stats_rate_dump(struct seq_file *m)
+{
+	struct stats_sta *cur, *next;
+
+	seq_puts(m, "# mac mcs bw\n");
+	spin_lock(&state_lock);
+	list_for_each_entry_safe(cur, next, &state_head, list)
+	{
+		if (cur->mcs == 0xff)
+			continue;
+		seq_printf(m, "%pM %u %u\n", cur->macaddr, cur->mcs, cur->bw);
 	}
 	spin_unlock(&state_lock);
 
@@ -470,6 +489,8 @@ int nrc_stats_add(uint8_t *macaddr, int count)
 
 	sta->rssi = nrc_stats_rssi_init2();
 	sta->snr = nrc_stats_snr_init2();
+	sta->mcs = 0xff;                 /* nothing heard from it yet */
+	sta->bw = 0;
 
 	DBG_STATS("[add] %pM", macaddr);
 	spin_unlock(&state_lock);
@@ -490,26 +511,12 @@ int nrc_stats_del(uint8_t *macaddr)
 			kfree(cur->rssi);
 			kfree(cur->snr);
 			kfree(cur);
+			break;
 		}
 	}
 	spin_unlock(&state_lock);
 
 	return 0;
-}
-
-void nrc_stats_print(void)
-{
-	struct stats_sta *cur, *next;
-	int i = 0;
-
-	spin_lock(&state_lock);
-	list_for_each_entry_safe(cur, next, &state_head, list)
-	{
-		DBG_STATS("[%d] %pM snr:%d, rssi:%d", i++, cur->macaddr,
-			moving_average_compute(cur->snr),
-			moving_average_compute(cur->rssi));
-	}
-	spin_unlock(&state_lock);
 }
 
 int nrc_stats_report(struct nrc *nw, char *output, size_t output_len,
@@ -525,11 +532,6 @@ int nrc_stats_report(struct nrc *nw, char *output, size_t output_len,
 		return -1;
 
 	len = strnlen(output, output_len);
-
-	if (!nw->params->signal_monitor) {
-		DBG_CAPI("%s Failure. Signal Monitor is disabled.", __func__);
-		return -1;
-	}
 
 	spin_lock(&state_lock);
 	list_for_each_entry_safe(cur, next, &state_head, list)
@@ -621,6 +623,7 @@ int nrc_stats_report(struct nrc *nw, char *output, size_t output_len,
 	spin_unlock(&state_lock);
 	return 0;
 }
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_stats_report);
 
 int nrc_stats_report_count(void)
 {
@@ -635,6 +638,7 @@ int nrc_stats_report_count(void)
 	spin_unlock(&state_lock);
 	return i;
 }
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_stats_report_count);
 
 int nrc_stats_channel_noise_update(uint32_t freq, int8_t noise)
 {

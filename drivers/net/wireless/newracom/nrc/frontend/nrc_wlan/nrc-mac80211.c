@@ -28,6 +28,7 @@
 /* Common directory headers - Core */
 #include "nrc.h"
 #include "nrc-country.h"
+#include "nrc-wlan-params.h"
 #include "nrc-hif.h"
 
 /* Common directory headers - Debug & Trace */
@@ -42,7 +43,6 @@
 
 /* Local module headers */
 #include "nrc-mac80211.h"
-#include "nrc-netlink.h"
 #include "nrc-pm.h"
 #include "nrc-ps.h"
 #include "nrc-stats.h"
@@ -50,28 +50,24 @@
 #include "nrc-wlan-hal-init.h"
 #include "nrc-hal-core-interface.h"
 #include "nrc-wim-wlan.h"
+#include "nrc-trx-stats.h"
 #include "nrc-s1g.h"
 #include "nrc-mac80211-twt.h"
 #include "nrc-twt-sched.h"
+#include "nrc-wlan-ext.h"
 
-#if defined(CONFIG_SUPPORT_BD)
 #include <linux/kernel.h>
 #include <linux/fs.h>
-#include <asm/uaccess.h>
+
+static bool nrc_cancel_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif);
+static void nrc_bcn_mon_timer(struct timer_list *t);
+static void nrc_cleanup_ba_session_all(struct nrc *nw);
+static void nrc_mac_flush_txq(struct nrc *nw);
+static void nrc_mac_sched_scan_completed(struct ieee80211_hw *hw,
+					 struct ieee80211_vif *vif);
 
 /* Board Data validity flag - moved from HAL module to WLAN module */
 static bool g_bd_valid = false;
-#else
-#define US_BASE_FREQ 2412
-#define K1_BASE_FREQ 5180
-#define K2_BASE_FREQ 5180
-#define JP_BASE_FREQ 5200
-#define TW_BASE_FREQ 5180
-#define EU_BASE_FREQ 5180
-#define NZ_BASE_FREQ 5180
-#define AU_BASE_FREQ 5180
-#define SG_BASE_FREQ 5180
-#endif /* defined(CONFIG_SUPPORT_BD) */
 
 typedef struct _vendor_cmd_entry {
 	struct list_head list;
@@ -90,7 +86,17 @@ typedef struct _vendor_cmd_info {
 } VCMD_BACKUP_INFO;
 
 /* not convert bss_max_idle value using usf */
-bool no_convert_usf = false;
+static bool nrc_no_convert_usf;
+
+/**
+ * nrc_mac_set_no_convert_usf - keep the BSS max idle period as given
+ * @on: true: no USF conversion of the period set for a station
+ */
+void nrc_mac_set_no_convert_usf(bool on)
+{
+	nrc_no_convert_usf = on;
+}
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_mac_set_no_convert_usf);
 
 /*
  * Current alpha-2 country code. Sized for the trailing NUL so that it can be
@@ -120,29 +126,6 @@ char nrc_cc[3];
 
 #define FREQ_TO_100KHZ(mhz, khz) (mhz * 10 + khz / 100)
 
-#if defined(CONFIG_S1G_CHANNEL)
-static const struct ieee80211_sta_s1g_cap nrc_s1g_cap = {
-	.s1g = true,
-	.cap = {S1G_CAP0_SGI_1MHZ | S1G_CAP0_SGI_2MHZ | S1G_CAP0_SGI_4MHZ, 0, 0,
-		S1G_CAP3_MAX_MPDU_LEN, 0, S1G_CAP5_AMPDU, 0, S1G_CAP7_DUP_1MHZ,
-		S1G_CAP8_TWT_RESPOND | S1G_CAP8_TWT_REQUEST, 0},
-	.nss_mcs = {0xfc | 1, /* MCS 7 for 1 SS */
-		    /* RX Highest Supported Long GI Data Rate 0:7 */
-		    0,
-		    /* RX Highest Supported Long GI Data Rate 0:7 */
-		    /* TX S1G MCS Map 0:6 */
-		    0xfa,
-		    /* TX S1G MCS Map :7 */
-		    /* TX Highest Supported Long GI Data Rate 0:6 */
-		    0x80,
-		    /* TX Highest Supported Long GI Data Rate 7:8 */
-		    /* Rx Single spatial stream and S1G-MCS Map for 1MHz */
-		    /* Tx Single spatial stream and S1G-MCS Map for 1MHz */
-		    0},
-};
-static struct ieee80211_channel nrc_channels_s1ghz[MAX_S1G_CHANNEL_NUM];
-
-#else
 static struct ieee80211_channel nrc_channels_2ghz[] = {
 	CHAN2G(2412), /* Channel 1 */
 	CHAN2G(2417), /* Channel 2 */
@@ -216,9 +199,7 @@ static struct ieee80211_channel nrc_channels_5ghz[] = {
 	CHAN5G(5820), /* Channel 164 */
 	CHAN5G(5825), /* Channel 165 */
 };
-#endif /* CONFIG_S1G_CHANNEL */
 
-#if !defined(CONFIG_S1G_CHANNEL)
 static struct ieee80211_rate nrc_rates[] = {
 	/* 11b rates */
 	{.bitrate = 10},
@@ -237,27 +218,7 @@ static struct ieee80211_rate nrc_rates[] = {
 	{.bitrate = 360},
 	{.bitrate = 480},
 	{.bitrate = 540}};
-#else
-static struct ieee80211_rate nrc_rates[] = {
-	/* 11ah rates */
-	{.bitrate = 10},
-	{.bitrate = 20, .flags = IEEE80211_RATE_SHORT_PREAMBLE},
-	{.bitrate = 40, .flags = IEEE80211_RATE_SHORT_PREAMBLE},
-	//	{ .bitrate = 80, .flags = IEEE80211_RATE_SHORT_PREAMBLE },
-	//	{ .bitrate = 160, .flags = IEEE80211_RATE_SHORT_PREAMBLE },
-};
-#endif
 
-#if defined(CONFIG_S1G_CHANNEL)
-static const struct ieee80211_regdomain mac80211_regdom = {
-	.n_reg_rules = 1,
-	.alpha2 = "99",
-	.reg_rules =
-		{
-			REG_RULE(400, 1000, 4, 0, 30, 0),
-		},
-};
-#else
 static const struct ieee80211_regdomain mac80211_regdom = {
 	/*
 	 * All 5 GHz entries are proxy frequencies for S1G operation only;
@@ -278,7 +239,6 @@ static const struct ieee80211_regdomain mac80211_regdom = {
 			REG_RULE(5745 - 10, 5825 + 10, 40, 0, 30, 0),
 		},
 };
-#endif /* CONFIG_S1G_CHANNEL */
 
 static const char nrc_gstrings_stats[][ETH_GSTRING_LEN] = {
 	"tx_pkts_nic",	"tx_bytes_nic", "rx_pkts_nic",
@@ -287,20 +247,12 @@ static const char nrc_gstrings_stats[][ETH_GSTRING_LEN] = {
 };
 
 static const u32 nrc_cipher_supported[] = {
-#if !defined(CONFIG_S1G_CHANNEL)
 	WLAN_CIPHER_SUITE_WEP40,	WLAN_CIPHER_SUITE_WEP104,
 	WLAN_CIPHER_SUITE_TKIP,
-#endif
 	WLAN_CIPHER_SUITE_CCMP,
-#ifdef CONFIG_SUPPORT_CCMP_256
 	WLAN_CIPHER_SUITE_CCMP_256,
-#endif
-#ifdef CONFIG_SUPPORT_GCMP
 	WLAN_CIPHER_SUITE_GCMP,		WLAN_CIPHER_SUITE_GCMP_256,
-#endif
-#ifdef CONFIG_SUPPORT_GMAC
 	WLAN_CIPHER_SUITE_BIP_GMAC_128, WLAN_CIPHER_SUITE_BIP_GMAC_256,
-#endif
 
 	WLAN_CIPHER_SUITE_AES_CMAC,
 };
@@ -323,21 +275,23 @@ static const struct ieee80211_iface_combination if_comb_multi[] = {
 		.num_different_channels = 1,
 
 		.beacon_int_infra_match = true,
-#if !defined(CONFIG_S1G_CHANNEL)
 		.radar_detect_widths = BIT(NL80211_CHAN_WIDTH_20_NOHT) |
 				       BIT(NL80211_CHAN_WIDTH_20) |
 				       BIT(NL80211_CHAN_WIDTH_40) |
 				       BIT(NL80211_CHAN_WIDTH_80) |
 				       BIT(NL80211_CHAN_WIDTH_160),
-#endif
 	},
 };
 
-#if defined(CONFIG_SUPPORT_IBSS)
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 u64 current_bssid_beacon_timestamp;
 #endif
 
 static void nrc_vcmd_backup_init_info(u8 vif_id, struct nrc *nw);
+static void nrc_vendor_vif_init(struct nrc *nw, struct nrc_vif *i_vif);
+static void nrc_vendor_vif_stop(struct nrc_vif *i_vif);
+static void nrc_vendor_timed_abort(struct nrc_vif *i_vif);
+static void nrc_vendor_vif_free(struct nrc *nw, struct nrc_vif *i_vif);
 static VCMD_BACKUP_INFO *nrc_vcmd_backup_get_info_addr(u8 vif_id);
 static void nrc_vcmd_backup_del_all_entry(u8 vif_id);
 static int nrc_vcmd_backup_remove_entry(struct ieee80211_vif *vif, u8 subcmd);
@@ -347,7 +301,7 @@ static void force_sw_enc_mode_by_sta_type(struct nrc *nw,
 {
 	int is_relay = ((nw->vif[0] && nw->vif[1]) &&
 			(nw->params->sw_enc != WIM_ENCDEC_HYBRID));
-#ifdef CONFIG_SUPPORT_IBSS
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 	int is_ibss = (vif->type == NL80211_IFTYPE_ADHOC);
 #else
 	int is_ibss = 0;
@@ -389,43 +343,17 @@ static void force_sw_enc_mode_by_sta_type(struct nrc *nw,
 	}
 }
 
-static bool get_intf_addr(const char *intf_name, char *addr)
+/*
+ * Neither macaddr= nor the module's sysconfig gave this VIF an address.
+ * Use a random locally administered one rather than anything derived from
+ * another interface, so that no two units end up sharing an address.
+ */
+static void set_random_mac_address(struct mac_address *macaddr, int vif)
 {
-	struct socket *sock = NULL;
-	struct net_device *dev = NULL;
-	struct net *net = NULL;
-	int retval = 0;
-
-	if (!addr || !intf_name)
-		return false;
-
-	retval = sock_create(AF_INET, SOCK_STREAM, 0, &sock);
-	if (retval < 0)
-		return false;
-
-	net = sock_net(sock->sk);
-
-	dev = dev_get_by_name_rcu(net, intf_name);
-	if (!dev) {
-		sock_release(sock);
-		return false;
-	}
-
-	memcpy(addr, dev->dev_addr, 6);
-
-	sock_release(sock);
-
-	return true;
-}
-
-static void set_mac_address(struct mac_address *macaddr, u8 vif)
-{
-	eth_zero_addr(macaddr->addr);
-	get_intf_addr("eth0", macaddr->addr);
-
-	macaddr->addr[0] = 0x2;
-	macaddr->addr[1] = vif;
-	macaddr->addr[5]++;
+	eth_random_addr(macaddr->addr);
+	WARN_MAC(
+		"VIF%d: no MAC address from macaddr= or sysconfig, using random %pM",
+		vif, macaddr->addr);
 }
 
 static inline struct ieee80211_txq *to_txq(struct nrc_txq *p)
@@ -434,7 +362,10 @@ static inline struct ieee80211_txq *to_txq(struct nrc_txq *p)
 }
 
 /**
- * nrc_txq_init - Initialize txq driver data
+ * nrc_init_txq - Initialize txq driver data
+ * @txq: mac80211 txq
+ * @vif: interface of @txq
+ * @sta: station of @txq, NULL for a vif txq
  */
 static void nrc_init_txq(struct ieee80211_txq *txq, struct ieee80211_vif *vif,
 			 struct ieee80211_sta *sta)
@@ -571,7 +502,9 @@ static void nrc_mac_tx(struct ieee80211_hw *hw,
 }
 
 /**
- * nrc_wake_tx_queue
+ * nrc_wake_tx_queue - mac80211 wake_tx_queue callback
+ * @hw: the hardware
+ * @txq: txq with new frames
  *
  * The function moves skb in @txq to sk_buff_head in its private data
  * structure, and add it to woken up list.
@@ -594,15 +527,16 @@ static void nrc_wake_tx_queue(struct ieee80211_hw *hw,
 		return;
 	}
 
-	/* Enable PS wakeup for TX path - use state machine (atomic context safe) */
+	/*
+	 * Enable PS wakeup for TX path - use state machine (atomic context safe).
+	 * Under a STA TWT session the HAL leaves data to the next SP; the
+	 * management TXQ (e.g. deauth) wakes at once.
+	 */
 	if (NRC_DRV_IS_ASLEEP(hdev)) {
-		if (!(nw->twt_sched && hdev->params->twt_force_sleep)) {
-			/* Request wake using state machine - MUST use timeout=0 for atomic context */
-			DBG_PS("TXQ wakeup: Device asleep, waking for TX (TXQ has %u frames)",
-			       frame_cnt);
-			nrc_hal_ops_ps_request_wake(
-				0, NRC_PS_REASON_DRV_TX_WAKEUP);
-		}
+		/* async request: safe in atomic context */
+		DBG_PS("TXQ wakeup: Device asleep, waking for TX (TXQ has %lu frames)",
+		       frame_cnt);
+		nrc_hal_ops_ps_request_tx_wake(txq->tid == IEEE80211_NUM_TIDS);
 	}
 
 	spin_lock_bh(&nw->txq_lock);
@@ -643,6 +577,7 @@ void nrc_tx_tasklet(struct tasklet_struct *t)
 
 /**
  * nrc_kick_txq - push tx frames to hif.
+ * @nw: driver instance
  *
  * This function is called from both wake_tx_queue() callback
  * and the ac queue status event handler.
@@ -696,7 +631,7 @@ void nrc_cleanup_txq_all(struct nrc *nw)
 	spin_unlock_bh(&nw->txq_lock);
 }
 
-void nrc_cleanup_txq(struct nrc *nw, struct ieee80211_txq *txq)
+static void nrc_cleanup_txq(struct nrc *nw, struct ieee80211_txq *txq)
 {
 	struct sk_buff *skb;
 	struct nrc_txq *ntxq;
@@ -725,7 +660,7 @@ void nrc_cleanup_txq_by_macaddr(struct nrc *nw, struct ieee80211_vif *vif,
 	int i;
 
 	rcu_read_lock();
-	sta = ieee80211_find_all_sta(vif, macaddr);
+	sta = nrc_find_all_sta(vif, macaddr);
 
 	if (!sta) {
 		rcu_read_unlock();
@@ -754,9 +689,6 @@ static void nrc_assoc_h_basic(struct ieee80211_hw *hw,
 	DBG_MAC("%s: aid=%u, bssid=%pM", __func__, vif_cfg->aid, info->bssid);
 	i_vif->aid = vif_cfg->aid;
 
-#ifdef CONFIG_TRX_BACKOFF
-	nw->hdev->ampdu_supported = 0;
-#endif
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_AID, sizeof(vif_cfg->aid),
 				    &vif_cfg->aid);
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_BSSID, ETH_ALEN,
@@ -809,11 +741,14 @@ static void nrc_assoc_h_phymode(struct ieee80211_hw *hw,
 {
 	enum { PHY_HT_NONE = 0, PHY_11B = 1, PHY_HT_MF = 3 };
 	static char *const phymodestr[] = {"HT-none", "11b", "", "HT"};
+	struct nrc *nw = hw->priv;
 	u8 phymode;
 
 	/* HT_MF, non-HT, 11b */
 	if (sta->deflink.ht_cap.ht_supported)
 		phymode = PHY_HT_MF;
+	else if (nw->band == NL80211_BAND_5GHZ)
+		phymode = PHY_HT_NONE;
 	else if (sta->deflink.supp_rates[NL80211_BAND_2GHZ] >> 4)
 		phymode = PHY_HT_NONE;
 	else
@@ -852,13 +787,32 @@ out:
 		DBG_MAC("%s, diff=%lu", __func__, (unsigned long)diff);
 }
 
-static int nrc_vendor_update_beacon(struct ieee80211_hw *hw,
-				    struct ieee80211_vif *vif)
+/* Only a beaconing interface has a beacon template */
+static bool nrc_vif_sends_beacon(struct ieee80211_vif *vif)
+{
+	return vif->type == NL80211_IFTYPE_AP ||
+	       vif->type == NL80211_IFTYPE_ADHOC ||
+	       vif->type == NL80211_IFTYPE_MESH_POINT;
+}
+
+/* Sub-commands whose element rides in the beacon (vendor_skb.beacon) */
+static bool nrc_vendor_is_beacon_subcmd(u8 subcmd)
+{
+	return (subcmd >= NRC_SUBCMD_ANNOUNCE1 &&
+		subcmd <= NRC_SUBCMD_BCAST_FOTA_4) ||
+	       subcmd == NRC_SUBCMD_UTC;
+}
+
+static int __nrc_vendor_update_beacon(struct ieee80211_hw *hw,
+				      struct ieee80211_vif *vif)
 {
 	struct nrc *nw = hw->priv;
+	struct nrc_vif *i_vif;
 	struct sk_buff *skb, *b;
 	u8 *pos;
 	u16 need_headroom, need_tailroom;
+
+	lockdep_assert_held(&nw->vendor_ie_mtx);
 
 	/*
 	 * Only a beaconing interface has a beacon template, and mac80211
@@ -866,10 +820,9 @@ static int nrc_vendor_update_beacon(struct ieee80211_hw *hw,
 	 * any other type. The beacon-family vendor commands can arrive on a
 	 * STA vif, so refuse them here instead of tripping that warning.
 	 */
-	if (!vif || (vif->type != NL80211_IFTYPE_AP &&
-		     vif->type != NL80211_IFTYPE_ADHOC &&
-		     vif->type != NL80211_IFTYPE_MESH_POINT))
+	if (!vif || !nrc_vif_sends_beacon(vif))
 		return -EOPNOTSUPP;
+	i_vif = to_i_vif(vif);
 
 	b = ieee80211_beacon_get_template(hw, vif, NULL, vif->bss_conf.link_id);
 	if (!b)
@@ -878,9 +831,9 @@ static int nrc_vendor_update_beacon(struct ieee80211_hw *hw,
 	/* Track beacon template SKB from mac80211 (count_only, will be freed with tracking at line 959) */
 	NRC_SKB_TRACK_ALLOC(nw->hdev, b, HIF_TYPE_FRAME, false, false);
 
-	if (nw->vendor_skb_beacon) {
+	if (i_vif->vendor_skb.beacon) {
 		need_headroom = skb_headroom(b);
-		need_tailroom = nw->vendor_skb_beacon->len;
+		need_tailroom = i_vif->vendor_skb.beacon->len;
 
 		if (skb_tailroom(b) < need_tailroom) {
 			if (pskb_expand_head(b, need_headroom, need_tailroom,
@@ -891,20 +844,20 @@ static int nrc_vendor_update_beacon(struct ieee80211_hw *hw,
 				NRC_SKB_TRACK_FREE(nw->hdev, b, HIF_TYPE_FRAME,
 						   false, false);
 				NRC_SKB_TRACK_FREE(nw->hdev,
-						   nw->vendor_skb_beacon,
+						   i_vif->vendor_skb.beacon,
 						   HIF_TYPE_FRAME, false,
 						   false);
-				nw->vendor_skb_beacon = NULL;
+				i_vif->vendor_skb.beacon = NULL;
 				return 0;
 			}
 		}
-		pos = skb_put(b, nw->vendor_skb_beacon->len);
-		memcpy(pos, nw->vendor_skb_beacon->data,
-		       nw->vendor_skb_beacon->len);
+		pos = skb_put(b, i_vif->vendor_skb.beacon->len);
+		memcpy(pos, i_vif->vendor_skb.beacon->data,
+		       i_vif->vendor_skb.beacon->len);
 	}
 
 	if (b->len > WIM_MAX_SIZE) {
-		DBG_MAC("Fail to alloc skb for wim(b->len:%d, max: %d)", b->len,
+		DBG_MAC("Fail to alloc skb for wim(b->len:%u, max: %zu)", b->len,
 			WIM_MAX_SIZE);
 		NRC_SKB_TRACK_FREE(nw->hdev, b, HIF_TYPE_FRAME, false, false);
 		return -EMSGSIZE;
@@ -919,67 +872,89 @@ static int nrc_vendor_update_beacon(struct ieee80211_hw *hw,
 
 	/* Track beacon buffer free (from mac80211) */
 	NRC_SKB_TRACK_FREE(nw->hdev, b, HIF_TYPE_FRAME, false, false);
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
+}
+
+/* For mac80211 callbacks; the vendor paths hold vendor_ie_mtx already */
+static int nrc_vendor_update_beacon(struct ieee80211_hw *hw,
+				    struct ieee80211_vif *vif)
+{
+	struct nrc *nw = hw->priv;
+	int ret;
+
+	mutex_lock(&nw->vendor_ie_mtx);
+	ret = __nrc_vendor_update_beacon(hw, vif);
+	mutex_unlock(&nw->vendor_ie_mtx);
+	return ret;
 }
 
 static int nrc_vendor_update_probe_req(struct ieee80211_hw *hw,
 				       struct ieee80211_vif *vif)
 {
 	struct nrc *nw = hw->priv;
+	struct nrc_vif *i_vif = to_i_vif(vif);
 	struct sk_buff *skb;
 
-	if (nw->vendor_skb_probe_req->len > WIM_MAX_SIZE) {
-		DBG_MAC("Fail to alloc skb for wim(vendor_skb_probe_req->len:%d, max: %d)",
-			nw->vendor_skb_probe_req->len, WIM_MAX_SIZE);
+	lockdep_assert_held(&nw->vendor_ie_mtx);
+
+	if (i_vif->vendor_skb.probe_req->len > WIM_MAX_SIZE) {
+		DBG_MAC("Fail to alloc skb for wim(vendor_skb_probe_req->len:%u, max: %zu)",
+			i_vif->vendor_skb.probe_req->len, WIM_MAX_SIZE);
 		return -EMSGSIZE;
 	}
 
 	skb = nrc_hal_ops_wim_alloc_skb_vif(vif, WIM_CMD_SET, WIM_MAX_SIZE);
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_PROBE_REQ_VENDOR_IE,
-				    nw->vendor_skb_probe_req->len,
-				    nw->vendor_skb_probe_req->data);
+				    i_vif->vendor_skb.probe_req->len,
+				    i_vif->vendor_skb.probe_req->data);
 
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 }
 
 static int nrc_vendor_update_probe_rsp(struct ieee80211_hw *hw,
 				       struct ieee80211_vif *vif)
 {
 	struct nrc *nw = hw->priv;
+	struct nrc_vif *i_vif = to_i_vif(vif);
 	struct sk_buff *skb;
 
-	if (nw->vendor_skb_probe_rsp->len > WIM_MAX_SIZE) {
-		DBG_MAC("Fail to alloc skb for wim(vendor_skb_probe_rsp->len:%d, max: %d)",
-			nw->vendor_skb_probe_rsp->len, WIM_MAX_SIZE);
+	lockdep_assert_held(&nw->vendor_ie_mtx);
+
+	if (i_vif->vendor_skb.probe_rsp->len > WIM_MAX_SIZE) {
+		DBG_MAC("Fail to alloc skb for wim(vendor_skb_probe_rsp->len:%u, max: %zu)",
+			i_vif->vendor_skb.probe_rsp->len, WIM_MAX_SIZE);
 		return -EMSGSIZE;
 	}
 
 	skb = nrc_hal_ops_wim_alloc_skb_vif(vif, WIM_CMD_SET, WIM_MAX_SIZE);
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_PROBE_RSP_VENDOR_IE,
-				    nw->vendor_skb_probe_rsp->len,
-				    nw->vendor_skb_probe_rsp->data);
+				    i_vif->vendor_skb.probe_rsp->len,
+				    i_vif->vendor_skb.probe_rsp->data);
 
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 }
 
 static int nrc_vendor_update_assoc_req(struct ieee80211_hw *hw,
 				       struct ieee80211_vif *vif)
 {
 	struct nrc *nw = hw->priv;
+	struct nrc_vif *i_vif = to_i_vif(vif);
 	struct sk_buff *skb;
 
-	if (nw->vendor_skb_assoc_req->len > WIM_MAX_SIZE) {
-		DBG_MAC("Fail to alloc skb for wim(vendor_skb_assoc_req->len:%d, max: %d)",
-			nw->vendor_skb_assoc_req->len, WIM_MAX_SIZE);
+	lockdep_assert_held(&nw->vendor_ie_mtx);
+
+	if (i_vif->vendor_skb.assoc_req->len > WIM_MAX_SIZE) {
+		DBG_MAC("Fail to alloc skb for wim(vendor_skb_assoc_req->len:%u, max: %zu)",
+			i_vif->vendor_skb.assoc_req->len, WIM_MAX_SIZE);
 		return -EMSGSIZE;
 	}
 
 	skb = nrc_hal_ops_wim_alloc_skb_vif(vif, WIM_CMD_SET, WIM_MAX_SIZE);
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_ASSOC_REQ_VENDOR_IE,
-				    nw->vendor_skb_assoc_req->len,
-				    nw->vendor_skb_assoc_req->data);
+				    i_vif->vendor_skb.assoc_req->len,
+				    i_vif->vendor_skb.assoc_req->data);
 
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 }
 
 static int nrc_mac_start(struct ieee80211_hw *hw)
@@ -990,7 +965,10 @@ static int nrc_mac_start(struct ieee80211_hw *hw)
 	int alloc_size;
 
 	DBG_MAC("%s called", __FUNCTION__);
-#if defined(CONFIG_SUPPORT_BD)
+
+	/* A restart or resume calls .start without .stop; keep the gate closed
+	 * until this start succeeds, so a failed start does not leave it open. */
+	nrc_mac_rx_gate(nw, false);
 	/*
 	 * nw->alpha2 is initialised to "99" (the driver sentinel for
 	 * "no CC set yet").  At boot with auto-loaded modules, cfg80211
@@ -1002,12 +980,14 @@ static int nrc_mac_start(struct ieee80211_hw *hw)
 	 * 'iw reg set US' runs before hostapd/wpa_supplicant starts.
 	 */
 	if (!nw->alpha2[0] || (nw->alpha2[0] == '9' && nw->alpha2[1] == '9')) {
+		const char *cc = nrc_reg_param_country(nw);
+
 		WARN_MAC(
-			"mac_start: no valid CC set (boot auto-load, CC=%c%c); defaulting to US",
+			"mac_start: no valid CC set (boot auto-load, CC=%c%c); defaulting to %s",
 			nw->alpha2[0] ? nw->alpha2[0] : '?',
-			nw->alpha2[1] ? nw->alpha2[1] : '?');
-		nw->alpha2[0] = 'U';
-		nw->alpha2[1] = 'S';
+			nw->alpha2[1] ? nw->alpha2[1] : '?', cc ? cc : "US");
+		nw->alpha2[0] = cc ? cc[0] : 'U';
+		nw->alpha2[1] = cc ? cc[1] : 'S';
 		nrc_restore_reg_domain(nw);
 	} else {
 		INFO_MAC("mac_start: CC already set to %c%c", nw->alpha2[0],
@@ -1019,7 +999,6 @@ static int nrc_mac_start(struct ieee80211_hw *hw)
 		ERR_MAC("mac_start: BD not loaded in FW (no valid CC?), blocking");
 		return -EINVAL;
 	}
-#endif
 
 	mutex_lock(&nw->state_mtx);
 
@@ -1033,7 +1012,9 @@ static int nrc_mac_start(struct ieee80211_hw *hw)
 		u16 init_aid = 0;
 		alloc_size = tlv_len(sizeof(u16)) + tlv_len(ETH_ALEN);
 		if (nrc_mac_is_s1g(hdev)) {
-			alloc_size += tlv_len(sizeof(u8));
+			alloc_size += tlv_len(sizeof(u8)); /* NDP_PREQ */
+			if (nw->params->enable_legacy_ack)
+				alloc_size += tlv_len(sizeof(u8)); /* LEGACY_ACK */
 		}
 		skb = nrc_hal_ops_wim_alloc_skb(WIM_CMD_SET, alloc_size);
 		if (!skb) {
@@ -1050,7 +1031,6 @@ static int nrc_mac_start(struct ieee80211_hw *hw)
 			u8 ndp_preq = nw->params->ndp_preq;
 			nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_NDP_PREQ,
 						    sizeof(u8), &ndp_preq);
-#if defined(CONFIG_SUPPORT_LEGACY_ACK)
 			if (nw->params->enable_legacy_ack) {
 				u8 legacy_ack = nw->params->enable_legacy_ack;
 				nrc_hal_ops_wim_skb_add_tlv(skb,
@@ -1058,30 +1038,40 @@ static int nrc_mac_start(struct ieee80211_hw *hw)
 							    sizeof(u8),
 							    &legacy_ack);
 			}
-#endif /* CONFIG_SUPPORT_LEGACY_ACK */
 		}
 
-		nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 	}
+
+	/* mac80211 accepts RX from here until .stop */
+	nrc_mac_rx_gate(nw, true);
+	nrc_stats_refresh_tx_stats_enable(true);
 
 	mutex_unlock(&nw->state_mtx);
 
 	return 0;
 }
 
-void nrc_mac_stop(struct ieee80211_hw *hw)
+static void nrc_mac_stop(struct ieee80211_hw *hw)
 {
 	struct nrc *nw = hw->priv;
 	struct nrc_hif_device *hdev = nw->hdev;
-	int ret = 0;
+	int ret;
 
 	DBG_MAC("%s called", __FUNCTION__);
+
+	/* No RX to mac80211 once .stop returns (see nrc_mac_rx_gate()) */
+	nrc_mac_rx_gate(nw, false);
+	/* no TX rate WIM after stop (mac80211 asks while removing stations) */
+	nrc_stats_refresh_tx_stats_enable(false);
 
 	mutex_lock(&nw->state_mtx);
 
 	/* Wake device if sleeping to ensure pending TX can be sent */
 	ret = nrc_ps_set_mode(nw, NRC_PS_NONE, 2000, NULL,
 			      NRC_PS_REASON_DRV_STA_ADD);
+	if (ret)
+		WRN("stop: PS wake failed: ret=%d", ret);
 
 	if (NRC_HIF_DRV_STATE(hdev) == NRC_DRV_STOP)
 		goto out;
@@ -1093,6 +1083,7 @@ void nrc_mac_stop(struct ieee80211_hw *hw)
 
 	cancel_delayed_work_sync(&nw->idle_work);
 	cancel_delayed_work_sync(&nw->beacon_loss_work);
+	cancel_delayed_work_sync(&nw->sta_csa_work);
 
 	nrc_ps_set_idle_mode(nw, "mac stop");
 
@@ -1135,13 +1126,16 @@ static int nrc_alloc_vif_index(struct nrc *nw, struct ieee80211_vif *vif)
 	return -EBUSY;
 }
 
-void nrc_free_vif_index(struct nrc *nw, struct ieee80211_vif *vif)
+static void nrc_free_vif_index(struct nrc *nw, struct ieee80211_vif *vif)
 {
 	struct nrc_vif *i_vif = to_i_vif(vif);
 
 	spin_lock_bh(&nw->vif_lock);
-	nw->vif[i_vif->index] = NULL;
-	nw->enable_vif[i_vif->index] = false;
+	/* Already released: a HW restart frees it before remove_interface */
+	if (i_vif->index >= 0 && i_vif->index < NR_NRC_VIF) {
+		nw->vif[i_vif->index] = NULL;
+		nw->enable_vif[i_vif->index] = false;
+	}
 	i_vif->index = -1;
 	spin_unlock_bh(&nw->vif_lock);
 }
@@ -1152,7 +1146,7 @@ bool nrc_access_vif(struct nrc *nw)
 
 	spin_lock_bh(&nw->vif_lock);
 	for (i = 0; i < ARRAY_SIZE(nw->vif); i++) {
-		/* FIXME: use vif_lock for fw_state -- sw.ki -- 2019-1022 */
+		/* FIXME: use vif_lock for fw_state */
 		if (nw->vif[i] /*&& nw->fw_state == NRC_FW_ACTIVE*/) {
 			spin_unlock_bh(&nw->vif_lock);
 			return true;
@@ -1161,6 +1155,7 @@ bool nrc_access_vif(struct nrc *nw)
 	spin_unlock_bh(&nw->vif_lock);
 	return false;
 }
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_access_vif);
 
 static const char *iftype_string(enum nl80211_iftype iftype)
 {
@@ -1202,17 +1197,13 @@ void nrc_mac_roc_finish(struct work_struct *work)
 	ieee80211_remain_on_channel_expired(nw->hw);
 }
 
-#ifdef CONFIG_USE_SCAN_TIMEOUT
-static void nrc_mac_scan_timeout(struct work_struct *work);
-#endif
-
-extern bool signal_monitor;
 
 static int nrc_mac_add_interface(struct ieee80211_hw *hw,
 				 struct ieee80211_vif *vif)
 {
 	struct nrc *nw = hw->priv;
 	struct nrc_vif *i_vif = to_i_vif(vif);
+	struct nrc_vendor_skbs vendor_skb;
 	u64 now = 0, diff = 0;
 
 	/* NOTE: BD gate removed from add_interface — mac80211 can call this before
@@ -1227,10 +1218,30 @@ static int nrc_mac_add_interface(struct ieee80211_hw *hw,
 	 *  it will be related to Wi-Fi P2P
 	 */
 	/* vif->driver_flags |= IEEE80211_VIF_SUPPORTS_UAPSD; */
+	/* A HW restart re-adds the same vif: stop its timers before the wipe */
+	nrc_max_idle_timer_stop(i_vif);
+	/*
+	 * nrc_mac_restart() has cleared associated, so beacon RX no longer
+	 * re-arms it; del_timer_sync() also stops its own re-arming.
+	 */
+	if (i_vif->bcn_mon_timer.function)
+		del_timer_sync(&i_vif->bcn_mon_timer);
+	nrc_vendor_timed_abort(i_vif);
+	nrc_vendor_vif_stop(i_vif);
+	/* ...and keeps its vendor elements across it (NULL on a new vif) */
+	vendor_skb = i_vif->vendor_skb;
 	memset(i_vif, 0, sizeof(*i_vif));
+	i_vif->vendor_skb = vendor_skb;
 
-	if (WARN_ON(nrc_alloc_vif_index(nw, vif) < 0))
+	if (WARN_ON_ONCE(nrc_alloc_vif_index(nw, vif) < 0))
 		return -1;
+
+	/* Any vif can become a STA later through change_interface() */
+	timer_setup(&i_vif->bcn_mon_timer, nrc_bcn_mon_timer, 0);
+
+	/* Before any successful exit: every added vif has its timer set up */
+	nrc_max_idle_timer_init(i_vif);
+	nrc_vendor_vif_init(nw, i_vif);
 
 	if (vif->type == NL80211_IFTYPE_MONITOR) {
 		/*
@@ -1243,11 +1254,12 @@ static int nrc_mac_add_interface(struct ieee80211_hw *hw,
 		goto out;
 	}
 
+	nw->reg_locked = false;
 	nw->promisc = false;
 
-	if (vif->type == NL80211_IFTYPE_AP || vif->type == NL80211_IFTYPE_WDS ||
+	if (vif->type == NL80211_IFTYPE_AP ||
 	    vif->type == NL80211_IFTYPE_P2P_GO
-#if defined CONFIG_SUPPORT_IBSS
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 	    || vif->type == NL80211_IFTYPE_ADHOC
 #endif
 	) {
@@ -1325,27 +1337,14 @@ static int nrc_mac_add_interface(struct ieee80211_hw *hw,
 	spin_lock_init(&i_vif->preassoc_sta_lock);
 	INIT_LIST_HEAD(&i_vif->preassoc_sta_list);
 
-#ifdef CONFIG_USE_SCAN_TIMEOUT
-	INIT_DELAYED_WORK(&i_vif->scan_timeout, nrc_mac_scan_timeout);
-#endif
-
-	if (vif->type == NL80211_IFTYPE_MESH_POINT) {
-		signal_monitor = true;
-		nw->params->signal_monitor = true;
-	}
-
 	DBG_MAC("%s addr:%pM hwindex:%d %s", __func__, vif->addr, i_vif->index,
 		iftype_string(vif->type));
 
 	if (vif->type == NL80211_IFTYPE_AP) {
-		ap_max_idle_timer_start(nw, i_vif);
+		nrc_max_idle_ap_start(i_vif);
 		/* TODO: check TWT capability before starting */
 		// nrc_twt_sched_start(nw, vif);
 		/* TODO: stop TWT if interface changed to STA */
-	}
-
-	if (vif->type == NL80211_IFTYPE_STATION) {
-		timer_setup(&i_vif->bcn_mon_timer, nrc_bcn_mon_timer, 0);
 	}
 
 out:
@@ -1362,6 +1361,7 @@ out:
 	    (vif->type == NL80211_IFTYPE_STATION)) {
 		nrc_vcmd_backup_init_info(i_vif->index, nw);
 	}
+	nrc_ps_twt_update(nw);
 
 	return 0;
 
@@ -1388,6 +1388,14 @@ static int nrc_mac_change_interface(struct ieee80211_hw *hw,
 	if (vif->type == NL80211_IFTYPE_AP) {
 		nrc_twt_sched_stop(nw, vif);
 	}
+	/* hostapd, or a mesh leave, turns the vif back into a STA: remove_interface() sees a STA then */
+	if (nrc_ap_tsf_vif(vif))
+		nrc_ap_tsf_stop(nw, vif);
+
+	/* The timer callback picks AP or STA work by vif->type: stop it first */
+	nrc_max_idle_timer_stop(i_vif);
+	if (vif->type == NL80211_IFTYPE_STATION)
+		del_timer_sync(&i_vif->bcn_mon_timer);
 
 	vif->type = newtype;
 	vif->p2p = newp2p;
@@ -1400,10 +1408,8 @@ static int nrc_mac_change_interface(struct ieee80211_hw *hw,
 
 	vif->cab_queue = 0;
 
-	ap_max_idle_timer_stop(nw, i_vif);
-
 	if (newtype == NL80211_IFTYPE_AP) {
-		ap_max_idle_timer_start(nw, i_vif);
+		nrc_max_idle_ap_start(i_vif);
 
 		/* TODO: check TWT capability before starting */
 		//nrc_twt_sched_start(nw, vif);
@@ -1420,6 +1426,18 @@ static void nrc_mac_remove_interface(struct ieee80211_hw *hw,
 	struct nrc_hif_device *hdev = nw->hdev;
 	struct nrc_vif *i_vif = to_i_vif(vif);
 
+	/* A P2P GO (type AP) runs the timer too: stop it before the early return */
+	nrc_max_idle_timer_stop(i_vif);
+	/* The STA reinstall work refills the vendor buffers: stop it first */
+	if ((vif->type == NL80211_IFTYPE_STATION) && (i_vif->index >= 0) &&
+	    (i_vif->index < VIF_MAX))
+		cancel_delayed_work_sync(
+			&nrc_vcmd_backup_get_info_addr(i_vif->index)
+				 ->vcmd_backup_reinstall);
+	/* Vendor commands reach monitor and P2P vifs as well */
+	nrc_vendor_vif_stop(i_vif);
+	nrc_vendor_vif_free(nw, i_vif);
+
 	if (vif->type == NL80211_IFTYPE_MONITOR || vif->p2p) {
 		if (vif->type == NL80211_IFTYPE_MONITOR) {
 			nrc_ampdu_mon_deinit();
@@ -1432,12 +1450,8 @@ static void nrc_mac_remove_interface(struct ieee80211_hw *hw,
 
 	flush_workqueue(hdev->event_workqueue);
 
-	if (vif->type == NL80211_IFTYPE_AP) {
-		ap_max_idle_timer_stop(nw, i_vif);
-	}
-
 	if (vif->type == NL80211_IFTYPE_STATION) {
-		try_to_del_timer_sync(&i_vif->bcn_mon_timer);
+		del_timer_sync(&i_vif->bcn_mon_timer);
 		i_vif->associated = false;
 		i_vif->fw_channel_set = false;
 	}
@@ -1449,25 +1463,28 @@ static void nrc_mac_remove_interface(struct ieee80211_hw *hw,
 	nrc_ps_set_mode(nw, NRC_PS_NONE, 2000, NULL,
 			NRC_PS_REASON_DRV_STA_REMOVE);
 
-	if ((vif->type == NL80211_IFTYPE_AP) ||
-	    (vif->type == NL80211_IFTYPE_STATION)) {
-		nrc_vcmd_backup_del_all_entry(i_vif->index);
+	if (vif->type == NL80211_IFTYPE_STATION) {
+		nrc_sta_csa_clear(nw, vif);
+		cancel_delayed_work_sync(&nw->sta_csa_work);
+	}
+	if (nrc_ap_tsf_vif(vif))
+		nrc_ap_tsf_stop(nw, vif);
 
-		if ((vif->type == NL80211_IFTYPE_STATION) &&
-		    (i_vif->index < VIF_MAX))
-			cancel_delayed_work_sync(
-				&nrc_vcmd_backup_get_info_addr(i_vif->index)
-					 ->vcmd_backup_reinstall);
+	/* A HW restart releases the index (-1) before the vif is added again */
+	if (((vif->type == NL80211_IFTYPE_AP) ||
+	     (vif->type == NL80211_IFTYPE_STATION)) &&
+	    (i_vif->index >= 0) && (i_vif->index < VIF_MAX)) {
+		mutex_lock(&nw->vendor_ie_mtx);
+		nrc_vcmd_backup_del_all_entry(i_vif->index);
+		mutex_unlock(&nw->vendor_ie_mtx);
 	}
 
 	nrc_cleanup_txq(nw, vif->txq);
 
-#ifdef CONFIG_USE_SCAN_TIMEOUT
-	cancel_delayed_work_sync(&i_vif->scan_timeout);
-#endif
 	/* PS is now synchronous - chip is awake after nrc_ps_set_mode returns */
 	nrc_wim_wlan_unset_sta_type(vif);
 	nrc_free_vif_index(hw->priv, vif);
+	nrc_ps_twt_update(nw);
 
 	if (vif->type == NL80211_IFTYPE_AP) {
 		nrc_twt_sched_stop(nw, vif);
@@ -1475,54 +1492,102 @@ static void nrc_mac_remove_interface(struct ieee80211_hw *hw,
 	DBG_MAC("%s:end", __func__);
 }
 
-static u16 total_sta; /* total number of STAs connected */
+static u16 kept_sta; /* STAs an AP keeps across a target restart */
 
-static void prepare_deauth_sta(void *data, struct ieee80211_sta *sta)
+static void count_kept_sta(void *data, struct ieee80211_sta *sta)
 {
-	struct nrc_sta *i_sta = to_i_sta(sta);
-	struct ieee80211_hw *hw = i_sta->nw->hw;
 	struct ieee80211_vif *vif = data;
-	struct sk_buff *skb = NULL;
-	struct ieee80211_tx_info *txi;
-	struct ieee80211_tx_control control = {.sta = sta};
 
-	if (!sta || !vif) {
-		WRN("Invalid argument");
-		return;
-	}
-
-	if (!ieee80211_find_sta(vif, sta->addr))
+	if (!sta || !vif)
 		return;
 
-	DBG_STATE("(AP Recovery) Disconnect STA(%pM) by force", sta->addr);
+	rcu_read_lock();
+	if (ieee80211_find_sta(vif, sta->addr))
+		++kept_sta;
+	rcu_read_unlock();
+}
 
-	/*
-	 * TX a deauth TO the STA so it knows the AP has restarted and must
-	 * reconnect.  Without this, the STA never receives a deauth (it only
-	 * loses beacons briefly), keeps its association state, and never
-	 * initiates a new connection after the AP comes back up.
-	 *
-	 * NOTE: We no longer inject a fake RX deauth via ieee80211_rx_irqsafe()
-	 * because in AP mode, mac80211's ieee80211_rx_h_mgmt() drops all
-	 * management frames for AP VIF type, so the fake deauth never gets
-	 * processed.  Instead, ieee80211_restart_hw() handles the mac80211
-	 * internal STA cleanup (sta_state 4→0 transitions) during reconfig.
-	 */
-	skb = ieee80211_deauth_get(hw, sta->addr, vif->addr, vif->addr,
-				   WLAN_REASON_DEAUTH_LEAVING, sta, true);
-	if (skb) {
-		skb_set_queue_mapping(skb, IEEE80211_AC_VO);
-		txi = IEEE80211_SKB_CB(skb);
-		txi->control.vif = vif;
-		DBG_STATE("(AP Recovery) TX deauth to STA(%pM) len=%u",
-			  sta->addr, skb->len);
-		nrc_mac_tx_process(hw, &control, skb, false);
-	} else {
-		ERR("(AP Recovery) Failed to create TX deauth for STA(%pM)",
-		    sta->addr);
+/*
+ * A STA may take a TSF of its AP that goes back for an AP restart, and leave
+ * (MONITOR_ABNORMAL_TSF of the STA target). A target restart (WDT) starts the
+ * TSF from 0 again, so keep a recent (TSF, host time) pair of each beaconing
+ * AP or mesh vif, and give the target the TSF it would have reached in the
+ * beacon enable of the restart.
+ * A mesh vif too: once the target has sent an ACK, the HW stamps the beacons of
+ * the AP vif (vif 1) of a MAP (mesh + AP) with TSF_0, the mesh vif's.
+ */
+#define NRC_AP_TSF_REF_PERIOD	(60 * HZ)
+
+static u64 nrc_boottime_us(void)
+{
+	return ktime_to_us(ktime_get_boottime());
+}
+
+void nrc_ap_tsf_work(struct work_struct *work)
+{
+	struct nrc *nw = container_of(to_delayed_work(work), struct nrc, ap_tsf_work);
+	bool again = false;
+	int i;
+
+	for (i = 0; i < NR_NRC_VIF; i++) {
+		struct ieee80211_vif *vif = nw->vif[i];
+		u64 host_us, tsf;
+
+		if (!vif || !nrc_ap_tsf_vif(vif) || !vif->bss_conf.enable_beacon)
+			continue;
+		again = true;
+		/* not while the target restarts, nor before its TSF is given back */
+		if (!NRC_DRV_IS_RUNNING(nw->hdev) || nw->ap_tsf[i].restore)
+			continue;
+		host_us = nrc_boottime_us();
+		/* A TSF below the last sample means the target restarted. */
+		if (nrc_wim_wlan_get_tsf(vif, &tsf) || !tsf || tsf < nw->ap_tsf[i].tsf)
+			continue;
+		nw->ap_tsf[i].tsf = tsf;
+		nw->ap_tsf[i].host_us = host_us;
 	}
+	if (again)
+		schedule_delayed_work(&nw->ap_tsf_work, NRC_AP_TSF_REF_PERIOD);
+}
 
-	++total_sta;
+/* AP or mesh vif @vif is removed or becomes another type: no TSF to keep for it */
+void nrc_ap_tsf_stop(struct nrc *nw, struct ieee80211_vif *vif)
+{
+	int i = hw_vifindex(vif);
+
+	cancel_delayed_work_sync(&nw->ap_tsf_work);
+	/* A HW restart releases the index (-1) before the vif is added again */
+	if (i < 0 || i >= NR_NRC_VIF)
+		return;
+	memset(&nw->ap_tsf[i], 0, sizeof(nw->ap_tsf[0]));
+}
+
+/* Beacon of AP or mesh vif @vif enabled or disabled by the WIM in @skb */
+static void nrc_ap_tsf_beacon(struct nrc *nw, struct ieee80211_vif *vif,
+			      struct sk_buff *skb, bool enable, u16 beacon_int)
+{
+	int i = hw_vifindex(vif);
+	u64 elapsed;
+	__le64 tsf;
+
+	if (!enable) {
+		/* a target with the beacon off starts its TSF from 0 again */
+		memset(&nw->ap_tsf[i], 0, sizeof(nw->ap_tsf[i]));
+		return;
+	}
+	if (nw->ap_tsf[i].restore) {
+		nw->ap_tsf[i].restore = false;
+		elapsed = nrc_boottime_us() - nw->ap_tsf[i].host_us;
+		/* ahead, never behind: 100 ppm of clock skew and a beacon interval */
+		nw->ap_tsf[i].tsf += elapsed + div_u64(elapsed, 10000) + (u64)beacon_int * 1024;
+		nw->ap_tsf[i].host_us = nrc_boottime_us();
+		tsf = cpu_to_le64(nw->ap_tsf[i].tsf);
+		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_TSF, sizeof(tsf), &tsf);
+		DBG_STATE("%s(%d) : TSF goes on at %llu us, %llu ms after the last read",
+			  vif->type == NL80211_IFTYPE_AP ? "AP" : "mesh", i,
+			  nw->ap_tsf[i].tsf, div_u64(elapsed, 1000));
+	}
+	mod_delayed_work(system_wq, &nw->ap_tsf_work, HZ);
 }
 
 static void scan_complete(struct ieee80211_hw *hw, bool aborted);
@@ -1537,6 +1602,10 @@ int nrc_mac_restart(struct nrc *nw)
 
 	for (i = 0; i < ARRAY_SIZE(nw->vif); i++) {
 		if (nw->vif[i]) {
+#if IS_ENABLED(CONFIG_NRC7394_IW_TXPOWER)
+			/* The rebooted FW lost the iw txpower, so the replay must resend it. */
+			to_i_vif(nw->vif[i])->txpwr_sent = 0;
+#endif
 			if (nw->vif[i]->type == NL80211_IFTYPE_STATION) {
 				/*
 				 * The target was rebooted due to watchdog.
@@ -1563,6 +1632,7 @@ int nrc_mac_restart(struct nrc *nw)
 				 * remain stale, blocking sched_scan after restart.
 				 */
 				to_i_vif(nw->vif[i])->associated = false;
+				nrc_ps_twt_update(nw);
 				if (!is_relay) {
 					nrc_vcmd_backup_init_info(i, nw);
 					return 0;
@@ -1572,51 +1642,39 @@ int nrc_mac_restart(struct nrc *nw)
 			} else if (nw->vif[i]->type == NL80211_IFTYPE_AP) {
 				struct nrc_vif *i_vif = to_i_vif(nw->vif[i]);
 
-				ap_max_idle_timer_stop(nw, i_vif);
-
-				ieee80211_iterate_stations_atomic(
-					nw->hw, prepare_deauth_sta,
-					(void *)nw->vif[i]);
-				DBG_STATE(
-					"AP(%d) : TX deauth sent to %d STA(s)",
-					i, total_sta);
+				nrc_max_idle_timer_stop(i_vif);
+				nrc_vendor_timed_abort(i_vif);
 
 				/*
-				 * Brief wait for the TX deauth to be sent out
-				 * over SPI before we shut down the HAL.
-				 * mac80211 STA cleanup is handled later by
-				 * ieee80211_restart_hw() during reconfig
-				 * (sta_state 4→3→2→1→0 transitions).
-				 *
-				 * The old retry loop (10 × 2s = 20s) waiting
-				 * for ieee80211_rx_irqsafe() to remove STAs
-				 * never worked in AP mode because mac80211's
-				 * ieee80211_rx_h_mgmt() drops management
-				 * frames for AP VIF type.
+				 * Keep the STAs: ieee80211_restart_hw() replays them and
+				 * their keys to the target, so they need not join again.
 				 */
-				if (total_sta)
-					msleep(200);
-
-				total_sta = 0;
+				kept_sta = 0;
+				ieee80211_iterate_stations_atomic(
+					nw->hw, count_kept_sta,
+					(void *)nw->vif[i]);
+				DBG_STATE("AP(%d) : keep %d STAs, the restart replays them",
+					  i, kept_sta);
+				/* the beacon enable of the restart gives the TSF back */
+				if (nw->ap_tsf[i].host_us)
+					nw->ap_tsf[i].restore = true;
 				nrc_hal_ops_tx_cleanup_queues();
 				nrc_mac_clean_txq(nw);
-				ap_max_idle_timer_stop(
-					nw,
-					to_i_vif(
-						nw->vif[i])); /* when restart or WDT , remove_interface is not called */
+				/* restart/WDT: remove_interface is not called */
+				nrc_max_idle_timer_stop(to_i_vif(nw->vif[i]));
 				nrc_free_vif_index(nw, nw->vif[i]);
 			} else if (nw->vif[i]->type ==
 				   NL80211_IFTYPE_MESH_POINT) {
 				DBG_STATE(
 					"mesh(%d) : Restart and do not repeering",
 					i);
+				/* the beacon enable of the restart gives the TSF back */
+				if (nw->ap_tsf[i].host_us)
+					nw->ap_tsf[i].restore = true;
 				nrc_hal_ops_tx_cleanup_queues();
 				nrc_mac_clean_txq(nw);
 				nrc_mac_flush_txq(nw);
 			}
-#ifdef CONFIG_S1G_CHANNEL
-			init_s1g_channels(nw);
-#endif /* #ifdef CONFIG_S1G_CHANNEL */
 		}
 	}
 
@@ -1629,7 +1687,7 @@ int nrc_mac_restart(struct nrc *nw)
  *
  * Sequence:
  * 1. Set WDT flags so vendor command backup is restored after MAC restart.
- * 2. Cleanup MAC layer state (deauth STAs, trigger reconnection).
+ * 2. Cleanup MAC layer state (an AP keeps its STAs, a STA reconnects).
  * 3. Shutdown HAL and hardware.
  * 4. Re-probe hardware and reload firmware.
  * 5. Re-send regulatory domain / channel table to freshly loaded FW.
@@ -1660,8 +1718,7 @@ int nrc_nw_restart_wlan(struct nrc *nw)
 
 	/*
 	 * 2. Cleanup MAC layer state.
-	 *    For AP mode this sends a TX deauth to each connected STA
-	 *    (via prepare_deauth_sta) so they know to reconnect.
+	 *    For AP mode the STAs are kept and replayed by the restart.
 	 *    For STA mode this triggers ieee80211_connection_loss().
 	 *    This must happen while the HIF/SPI path is still operational.
 	 */
@@ -1739,149 +1796,30 @@ get_wim_channel_width(enum nl80211_chan_width width)
 		return CH_WIDTH_5;
 	case NL80211_CHAN_WIDTH_10:
 		return CH_WIDTH_10;
-#if defined(CONFIG_S1G_CHANNEL)
-	case NL80211_CHAN_WIDTH_1:
-		return CH_WIDTH_1;
-	case NL80211_CHAN_WIDTH_2:
-		return CH_WIDTH_2;
-	case NL80211_CHAN_WIDTH_4:
-		return CH_WIDTH_4;
-	case NL80211_CHAN_WIDTH_8:
-		return CH_WIDTH_8;
-	case NL80211_CHAN_WIDTH_16:
-		return CH_WIDTH_16;
-	default:
-		return CH_WIDTH_1;
-#else
 	default:
 		return CH_WIDTH_20;
-#endif /* CONFIG_S1G_CHANNEL */
 	}
 }
 
-#if !defined(CONFIG_SUPPORT_BD)
-extern int kr_band;
-uint16_t get_base_freq(void)
+static void nrc_mac_add_tlv_channel(struct sk_buff *skb,
+				    struct cfg80211_chan_def *chandef)
 {
-	uint16_t ret_freq = 0;
-
-	if (nrc_cc[0] == 'U' && nrc_cc[1] == 'S') {
-		ret_freq = US_BASE_FREQ;
-	} else if (nrc_cc[0] == 'J' && nrc_cc[1] == 'P') {
-		ret_freq = JP_BASE_FREQ;
-	} else if (nrc_cc[0] == 'T' && nrc_cc[1] == 'W') {
-		ret_freq = TW_BASE_FREQ;
-	} else if (nrc_cc[0] == 'A' && nrc_cc[1] == 'U') {
-		ret_freq = AU_BASE_FREQ;
-	} else if (nrc_cc[0] == 'N' && nrc_cc[1] == 'Z') {
-		ret_freq = NZ_BASE_FREQ;
-	} else if (nrc_cc[0] == 'E' && nrc_cc[1] == 'U') {
-		ret_freq = EU_BASE_FREQ;
-	} else if (nrc_cc[0] == 'K' && nrc_cc[1] == 'R') {
-		ret_freq = (kr_band == 1) ? K1_BASE_FREQ : K2_BASE_FREQ;
-	} else if (nrc_cc[0] == 'S' && nrc_cc[1] == 'G') {
-		ret_freq = SG_BASE_FREQ;
-	} else if (country_match(eu_countries_cc, nrc_cc)) {
-		ret_freq = EU_BASE_FREQ;
-	}
-	return ret_freq;
-}
-#endif /* #if !defined(CONFIG_SUPPORT_BD) */
-
-#ifdef CONFIG_S1G_CHANNEL
-void init_s1g_channels(struct nrc *nw)
-{
-	struct ieee80211_channel *channels;
-	struct sk_buff *skb;
-	int i, freq, w;
-	extern char *nrc_country_code;
-
-	nrc_set_s1g_country(nrc_country_code);
-
-	DBG_MAC("%s:country table size:%d", __func__,
-		sizeof(struct s1g_channel_table) *
-			nrc_get_num_channels_by_current_country());
-	skb = nrc_hal_ops_wim_alloc_skb(WIM_CMD_SET, WIM_MAX_SIZE);
-	nrc_hal_ops_wim_skb_add_tlv(
-		skb, WIM_TLV_CH_TABLE,
-		sizeof(struct s1g_channel_table) *
-			nrc_get_num_channels_by_current_country(),
-		(struct s1g_channel_table *)nrc_get_current_s1g_cc_table());
-	nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
-
-	DBG_MAC("%s: Country: %s", __func__,
-		(char *)nrc_get_current_s1g_country());
-	skb = nrc_hal_ops_wim_alloc_skb(WIM_CMD_SET, WIM_MAX_SIZE);
-	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_COUNTRY_CODE, sizeof(u16),
-				    (char *)nrc_get_current_s1g_country());
-
-	nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
-	channels = nrc_channels_s1ghz;
-
-	for (i = 0; i < nrc_get_num_channels_by_current_country(); i++) {
-		freq = nrc_get_s1g_freq_by_arr_idx(i);
-		channels[i].band = NL80211_BAND_S1GHZ;
-		channels[i].center_freq = freq / 10;
-		channels[i].freq_offset = freq % 10 * 100;
-
-		w = nrc_get_s1g_width_by_arr_idx(i);
-
-		switch (w) {
-		default:
-		case 1:
-			channels[i].flags = IEEE80211_CHAN_1MHZ;
-			break;
-		case 2:
-			channels[i].flags = IEEE80211_CHAN_2MHZ;
-			break;
-		case 4:
-			channels[i].flags = IEEE80211_CHAN_4MHZ;
-			break;
-		}
-		channels[i].hw_value = i + 1;
-	}
-}
-#endif /* CONFIG_S1G_CHANNEL */
-
-void nrc_mac_add_tlv_channel(struct sk_buff *skb,
-			     struct cfg80211_chan_def *chandef)
-{
-#if !defined(CONFIG_S1G_CHANNEL)
 	enum nl80211_channel_type ch_type;
 	struct wim_channel_param ch_param;
 
 	ch_type = cfg80211_get_chandef_type(chandef);
 
 	/*temporarily resolved host system freezing */
-	if (WARN_ON(!chandef->chan))
+	if (!chandef->chan) {
+		ERR("channel TLV skipped: chandef has no channel");
 		return;
+	}
 
 	ch_param.channel = chandef->chan->center_freq;
 	ch_param.type = ch_type;
 	ch_param.width = get_wim_channel_width(chandef->width);
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_CHANNEL, sizeof(ch_param),
 				    &ch_param);
-#else
-	struct s1g_channel_table param;
-	static char *wim_s1g_alpha2;
-	wim_s1g_alpha2 = nrc_get_current_s1g_country();
-
-	param.alpha2[0] = wim_s1g_alpha2[0];
-	param.alpha2[1] = wim_s1g_alpha2[1];
-	param.alpha2[2] = wim_s1g_alpha2[2];
-	param.s1g_freq = FREQ_TO_100KHZ(chandef->chan->center_freq,
-					chandef->chan->freq_offset);
-	param.s1g_freq_index = nrc_get_channel_idx_by_freq(param.s1g_freq);
-	param.cca_level_type = nrc_get_cca_by_freq(param.s1g_freq);
-	nrc_s1g_set_channel_bw(param.s1g_freq, chandef);
-	param.chan_spacing = get_wim_channel_width(chandef->width);
-	param.global_oper_class = nrc_get_oper_class_by_freq(param.s1g_freq);
-	param.offset = nrc_get_offset_by_freq(param.s1g_freq);
-	param.primary_loc = nrc_get_pri_loc_by_freq(param.s1g_freq);
-
-	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_S1G_CHANNEL, sizeof(param),
-				    &param);
-#endif /* CONFIG_S1G_CHANNEL */
 }
 
 /**
@@ -2003,11 +1941,9 @@ static int nrc_mac_config(struct ieee80211_hw *hw, u32 changed)
 	struct ieee80211_channel ch = {
 		0,
 	};
-#if defined(CONFIG_SUPPORT_BD)
 	int i;
 	bool supp_ch_flag = false;
 	const struct bd_supp_param *supp_ch_list = NULL;
-#endif /* defined(CONFIG_SUPPORT_BD) */
 	struct cfg80211_chan_def chandef = {
 		0,
 	};
@@ -2028,7 +1964,6 @@ static int nrc_mac_config(struct ieee80211_hw *hw, u32 changed)
 	chandef.chan = &ch;
 
 	DBG_MAC("%s: changed: 0x%x", __FUNCTION__, changed);
-#if defined(CONFIG_SUPPORT_BD)
 	supp_ch_list = nrc_s1g_get_supp_ch_list();
 	if (supp_ch_list && supp_ch_list->num_ch) {
 		if (changed & IEEE80211_CONF_CHANGE_CHANNEL) {
@@ -2060,12 +1995,6 @@ static int nrc_mac_config(struct ieee80211_hw *hw, u32 changed)
 			}
 		}
 	}
-#else
-	if (nw->alpha2[0] != 'U' && nw->alpha2[1] != 'S' &&
-	    hw->conf.chandef.chan->center_freq == 2412) {
-		chandef.chan->center_freq = get_base_freq();
-	}
-#endif /* CONFIG_SUPPORT_BD */
 
 	if (changed & IEEE80211_CONF_CHANGE_CHANNEL) {
 		DBG_MAC("%s: changed: IEEE80211_CONF_CHANGE_CHANNEL ",
@@ -2077,11 +2006,8 @@ static int nrc_mac_config(struct ieee80211_hw *hw, u32 changed)
 		nw->band = hw->conf.chandef.chan->band;
 		nw->center_freq = hw->conf.chandef.chan->center_freq;
 
-#ifdef CONFIG_S1G_CHANNEL
-		init_s1g_channels(nw);
-#endif /* #ifdef CONFIG_S1G_CHANNEL */
 		nrc_mac_add_tlv_channel(skb, &chandef);
-		ret = nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		ret = nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 		/* TODO: band (2G, 5G, etc) and bandwidth (20MHz, 40MHz, etc) */
 	}
 
@@ -2158,6 +2084,10 @@ static void nrc_mac_update_p2p_ps(struct sk_buff *skb,
 
 /**
  * nrc_bss_handle_assoc - Handle BSS_CHANGED_ASSOC
+ * @hw: the hardware
+ * @vif: interface whose BSS changed
+ * @info: BSS configuration
+ * @skb: WIM request the handler adds TLVs to
  *
  * Calls nrc_bss_assoc() on association, manages the beacon-monitor timer,
  * and auto-starts the dynamic PS timer for deep-sleep modes.
@@ -2174,6 +2104,7 @@ static void nrc_bss_handle_assoc(struct ieee80211_hw *hw,
 	assoc = vif->cfg.assoc;
 
 	if (assoc) {
+		nw->reg_locked = true;
 		nrc_bss_assoc(hw, vif, info, skb);
 
 		spin_lock_bh(&nw->vif_lock);
@@ -2214,7 +2145,12 @@ static void nrc_bss_handle_assoc(struct ieee80211_hw *hw,
 		}
 		i_vif->associated = false;
 		spin_unlock_bh(&nw->vif_lock);
+		/* deep sleep STA lost its AP: stop the PS timer and wake */
+		if (vif->type == NL80211_IFTYPE_STATION &&
+		    nw->params->power_save >= NRC_PS_DEEPSLEEP_TIM)
+			nrc_ps_dyn_stop(nw, NRC_PS_REASON_DRV_BSS_CONFIG);
 	}
+	nrc_ps_twt_update(nw);
 
 	DBG_MAC("[BSS_CHANGED_ASSOC] VIF%d associated:%d beacon_timeout:%lu",
 		i_vif->index, i_vif->associated, i_vif->beacon_timeout);
@@ -2222,6 +2158,10 @@ static void nrc_bss_handle_assoc(struct ieee80211_hw *hw,
 
 /**
  * nrc_bss_handle_beacon_int - Handle BSS_CHANGED_BEACON_INT / BEACON_ENABLED
+ * @hw: the hardware
+ * @vif: interface whose BSS changed
+ * @info: BSS configuration
+ * @skb: WIM request the handler adds TLVs to
  * @beacon_enabled_changed: true when BSS_CHANGED_BEACON_ENABLED is also set
  *
  * Computes the S1G Short Beacon Interval for AP/MESH and pushes beacon
@@ -2241,10 +2181,13 @@ static void nrc_bss_handle_beacon_int(struct ieee80211_hw *hw,
 	DBG_MAC("beacon: %s, interval=%u, dtim_period:%u",
 		info->enable_beacon ? "enabled" : "disabled", info->beacon_int,
 		info->dtim_period);
+	if (beacon_enabled_changed)
+		nw->reg_locked = info->enable_beacon;
 
 	nw->beacon_int = bi = info->beacon_int;
 	if (!nw->params->disable_cqm && vif->type == NL80211_IFTYPE_STATION) {
-		i_vif->beacon_timeout = nw->params->beacon_loss_count * bi;
+		/* 0 means "no timeout" here: keep at least one interval */
+		i_vif->beacon_timeout = max(nw->beacon_loss_count, 1U) * bi;
 		DBG_MAC("[BSS_CHANGED_BEACON_INT] assoc:%d beacon_timeout:%lu",
 			i_vif->associated ? i_vif->index : -1,
 			i_vif->beacon_timeout);
@@ -2258,7 +2201,7 @@ static void nrc_bss_handle_beacon_int(struct ieee80211_hw *hw,
 	 */
 	if ((vif->type == NL80211_IFTYPE_AP ||
 	     vif->type == NL80211_IFTYPE_MESH_POINT
-#if defined(CONFIG_SUPPORT_IBSS)
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 	     || vif->type == NL80211_IFTYPE_ADHOC
 #endif
 	     ) &&
@@ -2277,19 +2220,31 @@ static void nrc_bss_handle_beacon_int(struct ieee80211_hw *hw,
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_DTIM_PERIOD,
 				    sizeof(dtim_period), &dtim_period);
 
-#if defined(CONFIG_SUPPORT_BEACON_BYPASS)
 	if (nw->params->enable_beacon_bypass) {
 		uint8_t enable = (uint8_t)nw->params->enable_beacon_bypass;
 
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_BEACON_BYPASS,
 					    sizeof(u8), &enable);
 	}
-#endif /* CONFIG_SUPPORT_BEACON_BYPASS */
 
-	if (beacon_enabled_changed)
+	if (beacon_enabled_changed) {
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_BEACON_ENABLE,
 					    sizeof(info->enable_beacon),
 					    &info->enable_beacon);
+#if IS_ENABLED(CONFIG_NRC7394_IW_TXPOWER)
+		/* AP start resets the FW txpower (TPC init), so resend the iw one. */
+		if (!info->enable_beacon)
+			i_vif->txpwr_sent = 0;
+#endif
+		/* The MCP NEXT_GROUP heartbeat stops with the AP beacon; keep the
+		 * firmware liveness verdict from reading that silence as dead.
+		 * AP only: the gate covers the MCP AP's SBR engine alone. */
+		if (vif->type == NL80211_IFTYPE_AP)
+			nrc_trx_stats_beacon(info->enable_beacon);
+		if (nrc_ap_tsf_vif(vif))
+			nrc_ap_tsf_beacon(nw, vif, skb, info->enable_beacon,
+					  info->beacon_int);
+	}
 
 	/* TWT scheduling must start after beacon interval is configured */
 	if (vif->type == NL80211_IFTYPE_AP)
@@ -2298,13 +2253,22 @@ static void nrc_bss_handle_beacon_int(struct ieee80211_hw *hw,
 
 /**
  * nrc_bss_handle_txpower - Handle BSS_CHANGED_TXPOWER
+ * @hw: the hardware
+ * @vif: interface whose BSS changed
+ * @info: BSS configuration
+ * @skb: WIM request the handler adds TLVs to
  */
 static void nrc_bss_handle_txpower(struct ieee80211_hw *hw,
+				   struct ieee80211_vif *vif,
 				   struct ieee80211_bss_conf *info,
 				   struct sk_buff *skb)
 {
 	int txpower = info->txpower;
 	uint16_t txpower_type = info->txpower_type;
+#if IS_ENABLED(CONFIG_NRC7394_IW_TXPOWER)
+	struct nrc_vif *i_vif = to_i_vif(vif);
+	u32 p = ((u32)txpower_type << 16) | (txpower & 0xffff);
+#endif
 
 	INFO("%s(changed:%s[PW=%d TYPE=%s])", __func__, "BSS_CHANGED_TXPOWER",
 	     txpower,
@@ -2312,20 +2276,25 @@ static void nrc_bss_handle_txpower(struct ieee80211_hw *hw,
 	     txpower_type		 ? "fixed" :
 					   "auto");
 
-#ifdef CONFIG_SUPPORT_IW_IWCONFIG_TXPWR
-	if (txpower < 1 || txpower > 30) {
+#if IS_ENABLED(CONFIG_NRC7394_IW_TXPOWER)
+	/* mac80211 resends the same value on AP/channel restarts; keep cli_app's. */
+	if (txpower_type == TXPWR_AUTO || p == i_vif->txpwr_sent) {
+		INFO("%s keep target txpower", __func__);
+	} else if (txpower < 1 || txpower > 30) {
 		INFO("%s invalid txpower (%d)", __func__, txpower);
 	} else {
-		u32 p = (txpower_type << 16) | txpower;
-
+		i_vif->txpwr_sent = p;
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_SET_TXPOWER,
 					    sizeof(u32), &p);
 	}
-#endif /* CONFIG_SUPPORT_IW_IWCONFIG_TXPWR */
+#endif /* CONFIG_NRC7394_IW_TXPOWER */
 }
 
 /**
  * nrc_bss_handle_ps - Handle BSS_CHANGED_PS
+ * @hw: the hardware
+ * @vif: interface whose BSS changed
+ * @info: BSS configuration
  *
  * Handles mac80211 PS notifications only for modem-sleep mode (power_save=1).
  * Skipped for:
@@ -2363,10 +2332,10 @@ static void nrc_bss_handle_ps(struct ieee80211_hw *hw,
 
 /* ---------- bss_info_changed dispatcher --------------------------------- */
 
-void nrc_mac_bss_info_changed(struct ieee80211_hw *hw,
-			      struct ieee80211_vif *vif,
-			      struct ieee80211_bss_conf *info,
-			      u64 changed)
+static void nrc_mac_bss_info_changed(struct ieee80211_hw *hw,
+				     struct ieee80211_vif *vif,
+				     struct ieee80211_bss_conf *info,
+				     u64 changed)
 {
 	struct nrc *nw = hw->priv;
 	struct nrc_hif_device *hdev = nw->hdev;
@@ -2385,7 +2354,6 @@ void nrc_mac_bss_info_changed(struct ieee80211_hw *hw,
 	if (changed & BSS_CHANGED_ASSOC)
 		nrc_bss_handle_assoc(hw, vif, info, skb);
 
-#ifndef CONFIG_S1G_CHANNEL
 	if (changed & BSS_CHANGED_BASIC_RATES) {
 		DBG_MAC("basic_rate: %08x", info->basic_rates);
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_BASIC_RATE,
@@ -2398,7 +2366,6 @@ void nrc_mac_bss_info_changed(struct ieee80211_hw *hw,
 					    sizeof(info->ht_operation_mode),
 					    &info->ht_operation_mode);
 	}
-#endif
 
 	if (changed & BSS_CHANGED_BSSID) {
 		DBG_MAC("bssid=%pM", info->bssid);
@@ -2408,11 +2375,19 @@ void nrc_mac_bss_info_changed(struct ieee80211_hw *hw,
 
 	if (changed & (BSS_CHANGED_BEACON_INT | BSS_CHANGED_BEACON_ENABLED)) {
 		/*
-		 * BEACON_ENABLE is owned exclusively by start_ap / stop_ap.
-		 * bss_info_changed is the live-reconfiguration path and only
-		 * updates timing parameters (BCN_INTV, SHORT_BCN_INTV, DTIM).
+		 * AP: BEACON_ENABLE is owned by start_ap / stop_ap.
+		 * Mesh / IBSS: mac80211 never calls start_ap, so BEACON_ENABLED
+		 * here is their only beacon on/off; like start_ap, no beacon
+		 * before BD is in FW.
 		 */
-		nrc_bss_handle_beacon_int(hw, vif, info, skb, false);
+		bool bcn_en = (changed & BSS_CHANGED_BEACON_ENABLED) &&
+			      vif->type != NL80211_IFTYPE_AP;
+
+		if (bcn_en && info->enable_beacon && !g_bd_valid) {
+			ERR_STATE("bss: BD not loaded in FW, beacon not enabled");
+			bcn_en = false;
+		}
+		nrc_bss_handle_beacon_int(hw, vif, info, skb, bcn_en);
 	}
 
 	if (changed & BSS_CHANGED_BEACON)
@@ -2445,7 +2420,7 @@ void nrc_mac_bss_info_changed(struct ieee80211_hw *hw,
 		DBG_MAC("%s(changed:%s)", __func__, "BSS_CHANGED_IDLE");
 
 	if (changed & BSS_CHANGED_TXPOWER)
-		nrc_bss_handle_txpower(hw, info, skb);
+		nrc_bss_handle_txpower(hw, vif, info, skb);
 
 	if (changed & BSS_CHANGED_P2P_PS) {
 		DBG_MAC("%s(changed:%s)", __func__, "BSS_CHANGED_P2P_PS");
@@ -2466,12 +2441,10 @@ void nrc_mac_bss_info_changed(struct ieee80211_hw *hw,
 		nrc_bss_handle_ps(hw, vif, info);
 
 	if (skb->len > sizeof(struct wim)) {
-		ret = nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
-		if (ret < 0) {
+		/* nrc_wim_send() frees skb on every path */
+		ret = nrc_hal_ops_wim_send(skb, GFP_KERNEL);
+		if (ret < 0)
 			ERR("failed to transmit a wim request (ret=%d)", ret);
-			NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_WIM, false,
-					   false);
-		}
 	} else {
 		NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_WIM, false, false);
 	}
@@ -2479,12 +2452,17 @@ void nrc_mac_bss_info_changed(struct ieee80211_hw *hw,
 
 /**
  * nrc_mac_start_ap - mac80211 start_ap callback
+ * @hw: the hardware
+ * @vif: AP interface
+ * @link_conf: link configuration (kernels with MLO link support)
  *
  * Called by mac80211 after all AP configuration (beacon interval, DTIM,
  * beacon template) is set in bss_conf and the beacon can be retrieved.
  * This is the proper place to initialise AP beaconing — mac80211 no longer
  * delivers BSS_CHANGED_BEACON / BSS_CHANGED_BEACON_ENABLED via
  * bss_info_changed() for the initial AP start.
+ *
+ * Return: 0 on success, negative errno on failure.
  */
 static int nrc_mac_start_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			    struct ieee80211_bss_conf *link_conf)
@@ -2498,12 +2476,10 @@ static int nrc_mac_start_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	INFO_STATE("start_ap: vif=%pM beacon_int=%u dtim_period=%u", vif->addr,
 		   info->beacon_int, info->dtim_period);
 
-#if defined(CONFIG_SUPPORT_BD)
 	if (!g_bd_valid) {
 		ERR_STATE("start_ap: BD not loaded in FW, blocking");
 		return -EINVAL;
 	}
-#endif
 
 	if (!vif->bss_conf.chandef.chan) {
 		ERR_STATE(
@@ -2527,11 +2503,10 @@ static int nrc_mac_start_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	nrc_bss_handle_beacon_int(hw, vif, info, skb, true);
 
 	if (skb->len > sizeof(struct wim)) {
-		ret = nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		/* nrc_wim_send() frees skb on every path */
+		ret = nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 		if (ret < 0) {
 			ERR_STATE("start_ap: failed WIM request (ret=%d)", ret);
-			NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_WIM, false,
-					   false);
 			return ret;
 		}
 	} else {
@@ -2543,17 +2518,22 @@ static int nrc_mac_start_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 
 /**
  * nrc_mac_stop_ap - mac80211 stop_ap callback
+ * @hw: the hardware
+ * @vif: AP interface
+ * @link_conf: link configuration (kernels with MLO link support)
  *
  * Called when the AP interface is stopped.  Disables beaconing in firmware.
  */
 static void nrc_mac_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			    struct ieee80211_bss_conf *link_conf)
 {
-	struct nrc_hif_device *hdev = ((struct nrc *)hw->priv)->hdev;
+	struct nrc *nw = hw->priv;
+	struct nrc_hif_device *hdev = nw->hdev;
 	struct sk_buff *skb;
 	u8 beacon_enable = 0;
 
 	INFO_STATE("stop_ap: vif=%pM", vif->addr);
+	nw->reg_locked = false;
 
 	skb = nrc_hal_ops_wim_alloc_skb_vif(vif, WIM_CMD_SET, WIM_MAX_SIZE);
 	if (!skb)
@@ -2561,15 +2541,17 @@ static void nrc_mac_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_BEACON_ENABLE,
 				    sizeof(beacon_enable), &beacon_enable);
+	/* the MCP heartbeat stops with the beacon (see nrc_bss_handle_beacon_int) */
+	if (vif->type == NL80211_IFTYPE_AP)
+		nrc_trx_stats_beacon(false);
+	nrc_ap_tsf_beacon(hw->priv, vif, skb, false, 0);
 
 	if (skb->len > sizeof(struct wim)) {
-		int ret = nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		/* nrc_wim_send() frees skb on every path */
+		int ret = nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 
-		if (ret < 0) {
+		if (ret < 0)
 			ERR_STATE("stop_ap: failed WIM request (ret=%d)", ret);
-			NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_WIM, false,
-					   false);
-		}
 	} else {
 		NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_WIM, false, false);
 	}
@@ -2583,8 +2565,7 @@ static int nrc_mac_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 
 	DBG_MAC("%s", __func__);
 	nrc_stats_add(sta->addr, 16);
-	//nrc_stats_print();
-	nrc_wim_wlan_change_sta(vif, sta, WIM_STA_CMD_ADD, 0);
+	nrc_wim_wlan_change_sta(vif, sta, WIM_STA_CMD_ADD, 0, GFP_KERNEL);
 
 	/* Initialize txq driver data.
 	 * Assumptions are:
@@ -2594,25 +2575,88 @@ static int nrc_mac_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	for (i = 0; i < ARRAY_SIZE(sta->txq); i++)
 		nrc_init_txq(sta->txq[i], vif, sta);
 
-	/* Set higher timeout of mac80211 TX Queue */
+	/*
+	 * Set higher timeout of mac80211 TX Queue: rate_control_set_rates() makes
+	 * mac80211 ask for the expected throughput and tune CoDel to it. Give it a
+	 * table with no rates, not NULL: under a bitrate mask (iw set bitrates)
+	 * mac80211 reads the table, and a NULL one is an Oops.
+	 */
 	if (nrc_mac_is_s1g(nw->hdev)) {
-		rate_control_set_rates(hw, sta, NULL);
+		struct ieee80211_sta_rates *rates = kzalloc(sizeof(*rates), GFP_KERNEL);
+
+		if (rates) {
+			for (i = 0; i < ARRAY_SIZE(rates->rate); i++)
+				rates->rate[i].idx = -1;
+			if (rate_control_set_rates(hw, sta, rates))
+				kfree(rates);
+		}
 	}
 	return 0;
 }
 
-int nrc_mac_sta_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-		       struct ieee80211_sta *sta)
+static int nrc_mac_sta_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			      struct ieee80211_sta *sta)
 {
 	struct nrc *nw = (struct nrc *)hw->priv;
 	struct nrc_sta *i_sta = to_i_sta(sta);
 
 	nrc_stats_del(sta->addr);
 	nrc_twt_sched_entry_del_all(nw, i_sta);
-	//nrc_stats_print();
-	nrc_wim_wlan_change_sta(vif, sta, WIM_STA_CMD_REMOVE, 0);
+	nrc_wim_wlan_change_sta(vif, sta, WIM_STA_CMD_REMOVE, 0,
+				GFP_KERNEL);
 
 	return 0;
+}
+
+/*
+ * After HT_AGG_BURST_RETRIES failed ADDBA requests, mac80211 refuses a new one
+ * with -EBUSY until HT_AGG_RETRIES_PERIOD (15 s) has passed since the last
+ * request, and for good after HT_AGG_MAX_RETRIES.
+ */
+#define NRC_BA_RETRY_PERIOD_MS	(15 * 1000)
+
+/*
+ * While an ADDBA request is out, mac80211 holds the frames of its TID until
+ * the answer or ADDBA_RESP_INTERVAL (1 s). A request that failed, declined or
+ * not answered, is asked again after the next wait of nrc_ba_retry_s[], each
+ * a longer one, so that a peer gone for a while gets its session back without
+ * each try holding its traffic for a second. After NRC_BA_MAX_FAILS failures
+ * in a row the peer is left without. A decline is not given up on at once:
+ * mac80211 also stops a request on its own (a restart, a rekey), which looks
+ * the same here. The waits keep within mac80211's own limits
+ * (HT_AGG_BURST_RETRIES, HT_AGG_MAX_RETRIES).
+ */
+#define NRC_BA_RESP_WAIT	HZ
+static const u8 nrc_ba_retry_s[] = { 5, 10, 20, 40, 80 };
+#define NRC_BA_MAX_FAILS	(ARRAY_SIZE(nrc_ba_retry_s) + 1)
+
+/* TX_STOP_CONT: a request that failed is asked again later */
+static void nrc_tx_ba_session_stopped(struct tx_ba_session *ba_session)
+{
+	const char *why;
+
+	if (ba_session->state != IEEE80211_BA_REQUEST) {
+		/* an operational session, torn down by the peer or by us */
+		ba_session->state = IEEE80211_BA_REJECT;
+		ba_session->ba_req_last_jiffies = jiffies;
+		return;
+	}
+
+	/* for the log only: mac80211 drops an answer that comes after the wait */
+	why = time_before(jiffies, ba_session->addba_jiffies + NRC_BA_RESP_WAIT) ?
+		"declined" : "no answer";
+
+	if (++ba_session->fails >= NRC_BA_MAX_FAILS) {
+		INFO_STATE("ADDBA %s, %d failed in a row, disable BA TID:%d",
+			   why, ba_session->fails, ba_session->tid);
+		ba_session->state = IEEE80211_BA_DISABLE;
+		return;
+	}
+
+	INFO_STATE("ADDBA %s (%d), retry in %d s TID:%d", why, ba_session->fails,
+		   nrc_ba_retry_s[ba_session->fails - 1], ba_session->tid);
+	ba_session->state = IEEE80211_BA_BACKOFF;
+	ba_session->retry_jiffies = jiffies + nrc_ba_retry_s[ba_session->fails - 1] * HZ;
 }
 
 static void nrc_tx_ba_session_work(struct work_struct *work)
@@ -2622,12 +2666,29 @@ static void nrc_tx_ba_session_work(struct work_struct *work)
 	struct nrc_sta *i_sta = ba_session->sta;
 	struct ieee80211_sta *peer_sta = to_ieee80211_sta(i_sta);
 	int ret = 0;
+	bool retry = false;
 
 	if (!peer_sta) {
 		DBG_MAC("Fail to set up BA. peer_sta is NULL");
 		return;
 	}
 
+	if (ba_session->state == IEEE80211_BA_BACKOFF) {
+		if (time_before(jiffies, ba_session->retry_jiffies))
+			return;
+		ba_session->state = IEEE80211_BA_NONE;
+		retry = true;
+	}
+
+	/*
+	 * Every QoS data frame queues this work, and ieee80211_start_tx_ba_session()
+	 * only queues mac80211's own work: the state moves on (TX_START -> REQUEST,
+	 * OPERATIONAL -> ACCEPT) in nrc_mac_ampdu_action, later. A start counts as a
+	 * REQUEST here at once, so the next frame's run does not start the same TID
+	 * again (a second start answers -EAGAIN, and stopping the session then makes
+	 * mac80211 warn in ieee80211_send_addba_with_timeout). -EAGAIN means a session
+	 * is already pending or running for the TID: left alone, not stopped.
+	 */
 	switch (ba_session->state) {
 	case IEEE80211_BA_NONE:
 	case IEEE80211_BA_CLOSE:
@@ -2635,18 +2696,25 @@ static void nrc_tx_ba_session_work(struct work_struct *work)
 			  peer_sta->addr);
 		i_sta->nw->hdev->ampdu_supported = true;
 		i_sta->nw->ampdu_reject = false;
-		if ((ret = ieee80211_start_tx_ba_session(
-			     peer_sta, ba_session->tid, 0)) != 0) {
-			if (ret == -EBUSY) {
-				DBG_AMPDU("RX rejected BA TID:%d",
+		ret = ieee80211_start_tx_ba_session(peer_sta, ba_session->tid, 0);
+		if (ret == 0 || ret == -EAGAIN) {
+			if (ret == -EAGAIN)
+				DBG_AMPDU("BA busy TID:%d - left as it is",
 					  ba_session->tid);
+			ba_session->state = IEEE80211_BA_REQUEST;
+			ba_session->ba_req_last_jiffies = jiffies;
+		} else {
+			if (ret == -EBUSY && retry) {
+				/* still refused after the period: mac80211 has given up */
+				INFO_STATE("BA refused again, disable BA TID:%d",
+					   ba_session->tid);
 				ba_session->state = IEEE80211_BA_DISABLE;
-			} else if (ret == -EAGAIN) {
-				DBG_AMPDU("BA busy TID:%d", ba_session->tid);
-				ieee80211_stop_tx_ba_session(peer_sta,
-							     ba_session->tid);
-				ba_session->state = IEEE80211_BA_NONE;
-				ba_session->ba_req_last_jiffies = 0;
+			} else if (ret == -EBUSY) {
+				INFO_STATE("too many failed BA requests, retry in %d s TID:%d",
+					   NRC_BA_RETRY_PERIOD_MS / 1000, ba_session->tid);
+				ba_session->state = IEEE80211_BA_BACKOFF;
+				ba_session->retry_jiffies =
+					jiffies + msecs_to_jiffies(NRC_BA_RETRY_PERIOD_MS);
 			} else if (ret == -EINVAL) {
 				DBG_AMPDU("Invalid BA TID:%d", ba_session->tid);
 				ieee80211_stop_tx_ba_session(peer_sta,
@@ -2664,7 +2732,8 @@ static void nrc_tx_ba_session_work(struct work_struct *work)
 		}
 		break;
 	case IEEE80211_BA_REJECT:
-		if (jiffies_to_msecs(jiffies -
+		/* u32 arithmetic: the stamp is u32, and on a 64-bit kernel jiffies is not */
+		if (jiffies_to_msecs((u32)jiffies -
 				     ba_session->ba_req_last_jiffies) > 5000) {
 			ba_session->state = IEEE80211_BA_NONE;
 			ba_session->ba_req_last_jiffies = 0;
@@ -2672,7 +2741,7 @@ static void nrc_tx_ba_session_work(struct work_struct *work)
 		}
 		break;
 	case IEEE80211_BA_REQUEST:
-		if (jiffies_to_msecs(jiffies -
+		if (jiffies_to_msecs((u32)jiffies -
 				     ba_session->ba_req_last_jiffies) > 5000) {
 			ba_session->state = IEEE80211_BA_NONE;
 			ba_session->ba_req_last_jiffies = 0;
@@ -2698,6 +2767,7 @@ static void nrc_init_sta_ba_session(struct ieee80211_sta *sta)
 				i_sta->tx_ba_session[i].state =
 					IEEE80211_BA_NONE;
 				i_sta->tx_ba_session[i].ba_req_last_jiffies = 0;
+				i_sta->tx_ba_session[i].fails = 0;
 				INIT_WORK(
 					&i_sta->tx_ba_session[i].ba_session_work,
 					nrc_tx_ba_session_work);
@@ -2754,9 +2824,6 @@ static int nrc_wim_change_sta_state(struct nrc *nw, struct ieee80211_vif *vif,
 		} else {
 			DBG_AMPDU("ready %pM", sta->addr);
 			nrc_init_sta_ba_session(sta);
-#ifdef CONFIG_S1G_CHANNEL
-			sta->ht_cap.ht_supported = true;
-#endif /* #ifdef CONFIG_S1G_CHANNEL */
 			nw->hdev->ampdu_supported = true;
 			nw->ampdu_reject = false;
 			nw->ampdu_started = true;
@@ -2764,7 +2831,7 @@ static int nrc_wim_change_sta_state(struct nrc *nw, struct ieee80211_vif *vif,
 		break;
 	}
 
-	return nrc_wim_wlan_change_sta(vif, sta, state, 0);
+	return nrc_wim_wlan_change_sta(vif, sta, state, 0, GFP_KERNEL);
 }
 
 static u16 convert_usf(u32 interval)
@@ -2792,6 +2859,38 @@ static u16 convert_usf(u32 interval)
 
 	return interval_usf;
 }
+
+#define nrc_sta_txpwr(sta)	(&(sta)->deflink.txpwr)
+
+static int nrc_mac_sta_set_txpwr(struct ieee80211_hw *hw,
+				 struct ieee80211_vif *vif,
+				 struct ieee80211_sta *sta)
+{
+	struct ieee80211_sta_txpwr *txpwr = nrc_sta_txpwr(sta);
+
+	/* A STA vif loses the FW cap on deep sleep (STAINFO is not retained). */
+	if (vif->type != NL80211_IFTYPE_AP && vif->type != NL80211_IFTYPE_MESH_POINT)
+		return -EOPNOTSUPP;
+	/* Fixed power turns off the per-frame gain the cap relies on. */
+	if (vif->bss_conf.txpower_type == NL80211_TX_POWER_FIXED)
+		return -EOPNOTSUPP;
+	if (txpwr->type == NL80211_TX_POWER_LIMITED &&
+	    (txpwr->power < 1 || txpwr->power > 30))
+		return -EINVAL;
+
+	DBG_MAC("%s: %pM %s %d dBm", __func__, sta->addr,
+		txpwr->type == NL80211_TX_POWER_LIMITED ? "limit" : "auto",
+		txpwr->power);
+	return nrc_wim_wlan_set_sta_txpwr(vif, sta,
+		txpwr->type == NL80211_TX_POWER_LIMITED ? txpwr->power : 0);
+}
+
+/*
+ * Explicit STA handler array
+ */
+static const struct nrc_sta_handler nrc_sta_handlers[] = {
+	{.sta_state = nrc_sta_h_bss_max_idle_period},
+};
 
 static int nrc_mac_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			     struct ieee80211_sta *sta,
@@ -2824,15 +2923,18 @@ static int nrc_mac_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		list_add_tail(&i_sta->list, &i_vif->preassoc_sta_list);
 		spin_unlock_irqrestore(&i_vif->preassoc_sta_lock, flags);
 
-		/* This value is set in rx_h_bss_max_idle_period normally when assoc frames are received
-		   but, While test of ifconfig up /down, some weired transition occured without any frame exchanges.
-		   so, values is set to zero. this causes invalid timer setting on STA.
-		*/
+		/*
+		 * This value is set in nrc_rx_h_bss_max_idle_period normally
+		 * when assoc frames are received but, While test of ifconfig
+		 * up /down, some weird transition occurred without any frame
+		 * exchanges. so, values is set to zero. this causes invalid
+		 * timer setting on STA.
+		 */
 
 		/* set default max_idle_period from AP */
-		DBG_MAC("%s: set default max_idle_period with AP's period: %lu",
-			__FUNCTION__, i_vif->max_idle_period);
-		if (nrc_mac_is_s1g(nw->hdev) && !no_convert_usf) {
+		DBG_MAC("set default max_idle_period with AP's period: %u",
+			i_vif->max_idle_period);
+		if (nrc_mac_is_s1g(nw->hdev) && !nrc_no_convert_usf) {
 			/* Convert in USF Format (Value (14bit) * USF(2bit)) and save it */
 			i_sta->max_idle.period =
 				convert_usf(i_vif->max_idle_period);
@@ -2868,7 +2970,12 @@ static int nrc_mac_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 
 	nrc_wim_change_sta_state(nw, vif, sta, new_state);
 
-	for (i = 0; i < nrc_sta_handlers_count; i++) {
+	/* A FW restart keeps the STA but drops its cap; mac80211 does not replay it. */
+	if (state_changed(ASSOC, AUTHORIZED) &&
+	    nrc_sta_txpwr(sta)->type == NL80211_TX_POWER_LIMITED)
+		nrc_mac_sta_set_txpwr(hw, vif, sta);
+
+	for (i = 0; i < ARRAY_SIZE(nrc_sta_handlers); i++) {
 		h = &nrc_sta_handlers[i];
 		h->sta_state(hw, vif, sta, old_state, new_state);
 	}
@@ -2894,8 +3001,9 @@ static void nrc_mac_sta_notify(struct ieee80211_hw *hw,
 			       enum sta_notify_cmd cmd,
 			       struct ieee80211_sta *sta)
 {
+	/* atomic: called from the mac80211 TX/RX path */
 	nrc_wim_wlan_change_sta(vif, sta, WIM_STA_CMD_NOTIFY,
-				cmd == STA_NOTIFY_SLEEP);
+				cmd == STA_NOTIFY_SLEEP, GFP_ATOMIC);
 }
 
 static int nrc_mac_set_tim(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
@@ -2906,11 +3014,13 @@ static int nrc_mac_set_tim(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
 	struct sk_buff *skb;
 	struct wim_tim_param *tim;
 
-	if (WARN_ON(i_sta->vif == NULL))
+	if (WARN_ON_ONCE(i_sta->vif == NULL))
 		return -EINVAL;
 
 	skb = nrc_hal_ops_wim_alloc_skb_vif(i_sta->vif, WIM_CMD_SET,
 					    WIM_MAX_SIZE);
+	if (!skb)
+		return -ENOMEM;
 
 	tim = nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_TIM_PARAM, sizeof(*tim),
 					  NULL);
@@ -2932,14 +3042,15 @@ static int nrc_mac_set_tim(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
 		}
 	}
 
-	return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	/* atomic: mac80211 calls set_tim under its TIM lock */
+	return nrc_hal_ops_wim_send(skb, GFP_ATOMIC);
 }
 
 static u16 mac80211_to_nrc_aci_map[4] = {3, 2, 1, 0};
 
-int nrc_mac_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-		    unsigned int link_id,
-		    u16 ac, const struct ieee80211_tx_queue_params *params)
+static int nrc_mac_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			   unsigned int link_id,
+			   u16 ac, const struct ieee80211_tx_queue_params *params)
 {
 	struct nrc *nw = hw->priv;
 	struct nrc_hif_device *hdev = nw->hdev;
@@ -2962,6 +3073,8 @@ int nrc_mac_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			skb = nrc_hal_ops_wim_alloc_skb_vif(
 				vif, WIM_CMD_SET,
 				tlv_len(sizeof(struct wim_tx_queue_param)));
+			if (!skb)
+				return -ENOMEM;
 			tqp[ac].ac = ac;
 			tqp[ac].txop = params->txop;
 			tqp[ac].cw_min = params->cw_min;
@@ -2980,7 +3093,7 @@ int nrc_mac_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 				__func__, ac, params->txop, params->cw_min,
 				params->cw_max, params->aifs, params->uapsd);
 
-			return nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+			return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 		}
 	}
 	return 0;
@@ -3065,6 +3178,7 @@ static int nrc_mac_ampdu_action(struct ieee80211_hw *hw,
 
 		i_sta->tx_ba_session[tid].state = IEEE80211_BA_REQUEST;
 		i_sta->tx_ba_session[tid].ba_req_last_jiffies = jiffies;
+		i_sta->tx_ba_session[tid].addba_jiffies = jiffies;
 		ieee80211_start_tx_ba_cb_irqsafe(vif, sta->addr, tid);
 		/*
 		 * Returning 0 from TX_START makes mac80211
@@ -3095,8 +3209,7 @@ static int nrc_mac_ampdu_action(struct ieee80211_hw *hw,
 			ret = -EOPNOTSUPP;
 			goto out;
 		}
-		i_sta->tx_ba_session[tid].state = IEEE80211_BA_REJECT;
-		i_sta->tx_ba_session[tid].ba_req_last_jiffies = jiffies;
+		nrc_tx_ba_session_stopped(&i_sta->tx_ba_session[tid]);
 		ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
 		/* BA session ended: resume normal PS idle timer */
 		nrc_ps_dyn_start(nw, 0, NRC_PS_REASON_DRV_BSS_CONFIG);
@@ -3104,6 +3217,7 @@ static int nrc_mac_ampdu_action(struct ieee80211_hw *hw,
 	case IEEE80211_AMPDU_TX_OPERATIONAL:
 		DBG_AMPDU("action: TX_OPERATIONAL");
 		i_sta->tx_ba_session[tid].state = IEEE80211_BA_ACCEPT;
+		i_sta->tx_ba_session[tid].fails = 0;
 		if (nrc_wim_wlan_ampdu_action(vif, WIM_AMPDU_TX_OPERATIONAL,
 					      sta, tid)) {
 			ret = -EOPNOTSUPP;
@@ -3192,7 +3306,7 @@ static void scan_complete(struct ieee80211_hw *hw, bool aborted)
 	nrc_ps_set_idle_mode_delay(nw, "scan complete", 2000);
 }
 
-void beacon_loss_check_work_handler(struct work_struct *work)
+void nrc_beacon_loss_check_work_handler(struct work_struct *work)
 {
 	struct nrc *nw = container_of(to_delayed_work(work), struct nrc,
 				      beacon_loss_work);
@@ -3223,31 +3337,12 @@ void nrc_mac_scan_completed_work_handler(struct work_struct *work)
 	struct wim_event_work *w =
 		container_of(work, struct wim_event_work, work);
 	struct nrc *nw = w->nw;
-#ifdef CONFIG_USE_SCAN_TIMEOUT
-	struct ieee80211_vif *vif = w->vif;
-#endif
 
 	//int delay_ms = 220;
 	int delay_ms = nw->beacon_int * 3;
 
 	/* timer must be updated first before changing scan_mode to IDLE */
-	if (!nw->params->disable_cqm) {
-		int i;
-
-		for (i = 0; i < NR_NRC_VIF; i++) {
-			struct nrc_vif *iv;
-
-			if (!nw->vif[i] ||
-			    nw->vif[i]->type != NL80211_IFTYPE_STATION)
-				continue;
-			iv = to_i_vif(nw->vif[i]);
-			if (iv->associated)
-				mod_timer(&iv->bcn_mon_timer,
-					  jiffies +
-						  msecs_to_jiffies(
-							  iv->beacon_timeout));
-		}
-	}
+	nrc_ps_bcn_mon_restart(nw);
 
 	mutex_lock(&nw->state_mtx);
 	DBG_MAC("scan results notify.");
@@ -3260,13 +3355,6 @@ void nrc_mac_scan_completed_work_handler(struct work_struct *work)
 		kfree(w);
 		return;
 	}
-
-#ifdef CONFIG_USE_SCAN_TIMEOUT
-	{
-		struct nrc_vif *i_vif = to_i_vif(vif);
-		cancel_delayed_work_sync(&i_vif->scan_timeout);
-	}
-#endif
 
 	mutex_unlock(&nw->state_mtx);
 
@@ -3287,30 +3375,25 @@ void nrc_mac_scan_completed_work_handler(struct work_struct *work)
 	mutex_unlock(&nw->state_mtx);
 
 	if (nrc_has_associated_sta_vif(nw)) {
-		if (!nw->params->disable_cqm) {
-			if (!nw->params->disable_cqm_on_scan) {
-				int i;
+		if (!nw->params->disable_cqm && !NRC_DISABLE_CQM_ON_SCAN) {
+			int i;
 
-				for (i = 0; i < NR_NRC_VIF; i++) {
-					struct nrc_vif *iv;
+			for (i = 0; i < NR_NRC_VIF; i++) {
+				struct nrc_vif *iv;
 
-					if (!nw->vif[i] ||
-					    nw->vif[i]->type !=
-						    NL80211_IFTYPE_STATION)
-						continue;
-					iv = to_i_vif(nw->vif[i]);
-					if (!iv->associated)
-						continue;
-					if (iv->is_bcn_timeout) {
-						INFO("VIF%d: delayed beacon loss due to scan",
-						     iv->index);
-						queue_delayed_work(
-							nw->hdev->workqueue,
-							&nw->beacon_loss_work,
-							msecs_to_jiffies(
-								delay_ms));
-						break;
-					}
+				if (!nw->vif[i] ||
+				    nw->vif[i]->type != NL80211_IFTYPE_STATION)
+					continue;
+				iv = to_i_vif(nw->vif[i]);
+				if (!iv->associated)
+					continue;
+				if (iv->is_bcn_timeout) {
+					INFO("VIF%d: delayed beacon loss due to scan",
+					     iv->index);
+					queue_delayed_work(nw->hdev->workqueue,
+							   &nw->beacon_loss_work,
+							   msecs_to_jiffies(delay_ms));
+					break;
 				}
 			}
 		}
@@ -3321,15 +3404,10 @@ void nrc_mac_scan_completed_work_handler(struct work_struct *work)
 	kfree(w);
 }
 
-bool nrc_cancel_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+static bool nrc_cancel_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
 	struct nrc *nw = hw->priv;
 	struct sk_buff *skb;
-#ifdef CONFIG_USE_SCAN_TIMEOUT
-	struct nrc_vif *i_vif = to_i_vif(vif);
-
-	cancel_delayed_work_sync(&i_vif->scan_timeout);
-#endif
 
 	DBG_MAC("%s called", __FUNCTION__);
 	if (atomic_read(&nw->scan_mode) != NRC_SCAN_MODE_ACTIVE_SCANNING &&
@@ -3340,7 +3418,7 @@ bool nrc_cancel_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 	}
 
 	skb = nrc_hal_ops_wim_alloc_skb_vif(vif, WIM_CMD_SCAN_STOP, 0);
-	nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 
 	change_scan_mode(nw, NRC_SCAN_MODE_IDLE);
 
@@ -3383,17 +3461,12 @@ out:
 		scan_complete(hw, false);
 }
 
-#ifdef NRC_BUILD_USE_HWSCAN
 static int __nrc_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			     struct cfg80211_scan_request *req,
 			     struct ieee80211_scan_ies *ies)
 {
 	struct nrc *nw = hw->priv;
 	struct nrc_hif_device *hdev = nw->hdev;
-#ifdef CONFIG_USE_SCAN_TIMEOUT
-	int scan_to = 30000; /* msec */
-	struct nrc_vif *i_vif = to_i_vif(vif);
-#endif
 	int ret;
 
 	mutex_lock(&nw->state_mtx);
@@ -3437,10 +3510,9 @@ static int __nrc_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		DBG_MAC("%s Channel noise reset fail", __func__);
 
 	if (nrc_has_associated_sta_vif(nw)) {
-		int i;
+		if (NRC_DISABLE_CQM_ON_SCAN && !nw->params->disable_cqm) {
+			int i;
 
-		if (!nw->params->disable_cqm &&
-		    nw->params->disable_cqm_on_scan) {
 			for (i = 0; i < NR_NRC_VIF; i++) {
 				struct nrc_vif *iv;
 
@@ -3449,11 +3521,9 @@ static int __nrc_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 					continue;
 				iv = to_i_vif(nw->vif[i]);
 				if (iv->associated) {
-					DBG_MAC("%s CQM timer off VIF%d %lu",
-						__func__, iv->index,
-						iv->beacon_timeout);
-					try_to_del_timer_sync(
-						&iv->bcn_mon_timer);
+					DBG_MAC("vif%d bcn mon off for scan: timeout=%lu",
+						iv->index, iv->beacon_timeout);
+					try_to_del_timer_sync(&iv->bcn_mon_timer);
 				}
 			}
 		}
@@ -3497,7 +3567,8 @@ static int __nrc_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	 * disconnect.  Both APs in a mutual ap+sta setup share the same
 	 * channel, so a single-channel directed probe is sufficient.
 	 */
-	if (vif->type == NL80211_IFTYPE_STATION) {
+	/* not while the STA has lost its uplink: a relay looks for its root on every channel */
+	if (vif->type == NL80211_IFTYPE_STATION && to_i_vif(vif)->associated) {
 		int vi;
 
 		rcu_read_lock();
@@ -3570,24 +3641,28 @@ static int __nrc_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 					__func__, to_i_vif(vif)->index,
 					ap_def.chan->center_freq);
 				nrc_mac_add_tlv_channel(ch_skb, &ap_def);
-				nrc_hal_ops_wim_request(ch_skb, 0, 0, false,
-							NULL);
+				nrc_hal_ops_wim_send(ch_skb, GFP_KERNEL);
 				to_i_vif(vif)->fw_channel_set = true;
 			}
 		}
 	}
 
-	nrc_wim_wlan_hw_scan(vif, req, ies);
+	ret = nrc_wim_wlan_hw_scan(vif, req, ies);
+	if (ret) {
+		ERR("%s: VIF%d scan request failed: %d", __func__,
+		    to_i_vif(vif)->index, ret);
+		/* undo the scan preparation above; mac80211 ends the scan */
+		if (NRC_DISABLE_CQM_ON_SCAN)
+			nrc_ps_bcn_mon_restart(nw);
+		if (nrc_has_associated_sta_vif(nw))
+			nrc_ps_dyn_start(nw, 0, NRC_PS_REASON_DRV_SCAN_ABORT);
+		goto out_idle;
+	}
 
 	if (req->n_ssids)
 		change_scan_mode(nw, NRC_SCAN_MODE_ACTIVE_SCANNING);
 	else
 		change_scan_mode(nw, NRC_SCAN_MODE_PASSIVE_SCANNING);
-
-#ifdef CONFIG_USE_SCAN_TIMEOUT
-	queue_delayed_work(nw->hdev->workqueue, &i_vif->scan_timeout,
-			   msecs_to_jiffies(scan_to));
-#endif
 
 	DBG_MAC("%s exit", __FUNCTION__);
 	mutex_unlock(&nw->state_mtx);
@@ -3607,28 +3682,6 @@ static int nrc_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	return __nrc_mac_hw_scan(hw, vif, &req->req, &req->ies);
 }
 
-#endif /* NRC_BUILD_USE_HWSCAN */
-#ifdef CONFIG_USE_SCAN_TIMEOUT
-static void nrc_mac_scan_timeout(struct work_struct *work)
-{
-	struct nrc_vif *i_vif;
-	struct sk_buff *skb;
-
-	i_vif = container_of(work, struct nrc_vif, scan_timeout.work);
-
-	skb = nrc_hal_ops_wim_alloc_skb_vif(i_vif->nw, to_ieee80211_vif(i_vif),
-					    WIM_CMD_SCAN_STOP, 0);
-	if (!skb)
-		return;
-
-	nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
-
-	change_scan_mode(i_vif->nw, NRC_SCAN_MODE_IDLE);
-
-	scan_complete(i_vif->nw->hw, true);
-}
-#endif
-
 static int nrc_mac_set_bitrate_mask(struct ieee80211_hw *hw,
 				    struct ieee80211_vif *vif,
 				    const struct cfg80211_bitrate_mask *mask)
@@ -3642,7 +3695,6 @@ static int nrc_mac_set_bitrate_mask(struct ieee80211_hw *hw,
 	DBG_MAC("%s legacy 0x%8X 0x%8X 0x%2X 0x%2X", __func__,
 		mask->control[0].legacy, mask->control[1].legacy,
 		mask->control[0].ht_mcs[0], mask->control[1].ht_mcs[0]);
-#ifndef CONFIG_S1G_CHANNEL
 	if (mask->control[band].ht_mcs[0] == 0xFF)
 		band = NL80211_BAND_5GHZ;
 	mcs_mask = mask->control[band].ht_mcs[0] & 0xFF;
@@ -3660,64 +3712,43 @@ static int nrc_mac_set_bitrate_mask(struct ieee80211_hw *hw,
 			mcs_mask = mcs_mask >> 1;
 		}
 	}
-#else
-	band = NL80211_BAND_S1GHZ;
-	mcs_level = 10;
-	mcs_mask = 0xFF;
-	i = 0; //for removing mask compiler warning
-#endif
 	skb = nrc_hal_ops_wim_alloc_skb_vif(vif, WIM_CMD_SET, WIM_MAX_SIZE);
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_MCS, sizeof(mcs_level),
 				    &mcs_level);
-	ret = nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	ret = nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 
 	return ret;
 }
 
-#ifndef NRC_BUILD_USE_HWSCAN
-static void nrc_mac_sw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-			    const u8 *mac_addr)
-{
-	struct nrc *nw = hw->priv;
-
-	DBG_MAC("%s", __func__);
-
-	mutex_lock(&nw->state_mtx);
-
-	if (atomic_read(&nw->scan_mode) == NRC_SCAN_MODE_IDLE) {
-		DBG_MAC("two sw_scans detected!");
-		goto out;
-	}
-
-	atomic_set(&nw->scan_mode, NRC_SCAN_MODE_SCANNING);
-out:
-	mutex_unlock(&nw->state_mtx);
-}
-
-static void nrc_mac_sw_scan_complete(struct ieee80211_hw *hw,
-				     struct ieee80211_vif *vif)
-{
-	struct nrc *nw = hw->priv;
-
-	DBG_MAC("%s", __func__);
-
-	mutex_lock(&nw->state_mtx);
-
-	if (atomic_read(&nw->scan_mode) == NRC_SCAN_MODE_SCANNING) {
-		DBG_MAC("Scan has not started!");
-		goto out;
-	}
-
-	atomic_set(&nw->scan_mode, NRC_SCAN_MODE_IDLE);
-out:
-	mutex_unlock(&nw->state_mtx);
-}
-#endif
-
+#define NRC_FLUSH_WAKE_MS 2000
+#define NRC_FLUSH_DRAIN_MS 1000
+/*
+ * A disconnecting STA: mac80211 flushes the vif (drop) right before the
+ * deauth/disassoc, flushes it again after, then removes the AP station.
+ * Asleep, the mac80211 queues are stopped and a flush cannot dequeue, so the
+ * deauth would stay in its TXQ past the station removal WIMs. A drop flush
+ * wakes the device for the frame; a flush without drop (also PTK rekey,
+ * nullfunc) waits until the HAL sent what it may send now (WIMs go first;
+ * the HAL dequeue puts a deauth ahead). Every STA-vif flush follows this;
+ * other vifs and vif-less flushes (scan, idle, suspend) are no-ops.
+ */
 static void nrc_mac_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			  u32 queues, bool drop)
 {
-	DBG_MAC("%s", __func__);
+	struct nrc *nw = hw->priv;
+
+	if (!vif || vif->type != NL80211_IFTYPE_STATION ||
+	    !NRC_DRV_IS_STARTED(nw->hdev))
+		return;
+
+	if (drop) {
+		nrc_ps_wake_for_cmd(nw, NRC_FLUSH_WAKE_MS,
+				    NRC_PS_REASON_DRV_TX_MGMT);
+		nrc_ps_cmd_done(nw, NRC_PS_REASON_DRV_TX_MGMT);
+		return;
+	}
+	/* the HAL warns when it times out */
+	nrc_hal_ops_tx_flush(NRC_FLUSH_DRAIN_MS);
 }
 
 static bool nrc_mac_tx_frames_pending(struct ieee80211_hw *hw)
@@ -3741,7 +3772,7 @@ static u64 nrc_mac_get_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
 	struct nrc *nw = hw->priv;
 
-#ifdef CONFIG_SUPPORT_IBSS
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 	if (vif->type == NL80211_IFTYPE_ADHOC) {
 		return current_bssid_beacon_timestamp;
 	} else {
@@ -3749,7 +3780,7 @@ static u64 nrc_mac_get_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 	}
 #else
 	return le64_to_cpu(_nrc_mac_get_tsf(nw));
-#endif /* CONFIG_SUPPORT_IBSS */
+#endif /* CONFIG_NRC7394_IBSS */
 }
 
 static void nrc_mac_set_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
@@ -3757,7 +3788,7 @@ static void nrc_mac_set_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 {
 }
 
-#ifdef CONFIG_SUPPORT_IBSS
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 /*
 * @tx_last_beacon: Determine whether the last IBSS beacon was sent by us.
 *  This is needed only for IBSS mode and the result of this function is
@@ -3806,11 +3837,11 @@ static int nrc_mac_set_rts_threshold(struct ieee80211_hw *hw, u32 value)
 	DBG_MAC("RTS Threshold: %u", value);
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_RTS_THRESHOLD, sizeof(u32),
 				    &value);
-	nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 	return 0;
 }
 
-static const char *nrc_cipher_str(u32 cipher)
+const char *nrc_cipher_str(u32 cipher)
 {
 	switch (cipher) {
 	case WLAN_CIPHER_SUITE_WEP40:
@@ -3846,12 +3877,47 @@ static int nrc_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	struct nrc_vif *i_vif = to_i_vif(vif);
 	int vif_id = i_vif->index;
 	int ret;
+	struct nrc_sta *pub_sta = NULL;
 
 	DBG_MAC("set_key VIF%d %s %s/%s idx=%d sw_enc=%d cap=0x%llx", vif_id,
 		(cmd == SET_KEY) ? "SET" : "DEL",
 		(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ? "PTK" : "GTK",
 		nrc_cipher_str(key->cipher), key->keyidx, nw->params->sw_enc,
 		nw->hdev->cap.vif_caps[vif_id].cap_mask);
+
+	/* DISABLE_KEY: clear the RX record of this key before any return */
+	if (cmd == DISABLE_KEY) {
+		struct ieee80211_sta *rsta;
+		bool cleared = false;
+
+		/* The clear is a writer of the same records that set_key
+		 * publishes under state_mtx, so take it here too instead of
+		 * relying on mac80211 to serialize the key operations. It is
+		 * dropped before synchronize_rcu_expedited(), and set_key never runs with
+		 * it held (the HW path below takes it). */
+		mutex_lock(&nw->state_mtx);
+		rcu_read_lock();
+		rsta = sta;
+		if (!rsta && vif->type == NL80211_IFTYPE_STATION &&
+		    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
+			rsta = ieee80211_find_sta(vif, vif->bss_conf.bssid);
+		if (rsta) {
+			struct nrc_sta *r_sta = to_i_sta(rsta);
+
+			if (rcu_access_pointer(r_sta->ptk) == key) {
+				RCU_INIT_POINTER(r_sta->ptk, NULL);
+				cleared = true;
+			}
+			if (rcu_access_pointer(r_sta->gtk) == key) {
+				RCU_INIT_POINTER(r_sta->gtk, NULL);
+				cleared = true;
+			}
+		}
+		rcu_read_unlock();
+		mutex_unlock(&nw->state_mtx);
+		if (cleared)
+			synchronize_rcu_expedited();
+	}
 
 	/* if use SW SECURITY, return 1 */
 	if (nw->params->sw_enc == WIM_ENCDEC_SW) {
@@ -3888,7 +3954,9 @@ static int nrc_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 
 	if (sta == NULL && vif->type == NL80211_IFTYPE_STATION &&
 	    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
+		rcu_read_lock();
 		sta = ieee80211_find_sta(vif, vif->bss_conf.bssid);
+		rcu_read_unlock();
 	}
 
 	if (cmd == DISABLE_KEY) {
@@ -3922,7 +3990,6 @@ static int nrc_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	}
 
 	/* Record key information to per-STA driver data structure for RX */
-	/* TODO: DISABLE_KEY -> later */
 	if (cmd == SET_KEY) {
 		/* HW does NOT Support BIP until now => need to SW-based Crypto => return 1 for this */
 		if (key->cipher == WLAN_CIPHER_SUITE_AES_CMAC ||
@@ -3933,6 +4000,16 @@ static int nrc_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			key->flags |= IEEE80211_KEY_FLAG_SW_MGMT_TX;
 			DBG_MAC("set_key VIF%d SET BIP cipher=%s — SW mgmt TX only",
 				vif_id, nrc_cipher_str(key->cipher));
+			ret = 1;
+			goto return_with_rcu_unlock;
+		}
+
+		/* FW cannot install this cipher => explicit SW crypto (return 1);
+		 * SW_CRYPTO_CONTROL makes any other HW install failure fatal */
+		if (nrc_wim_wlan_to_wim_cipher_type(key->cipher) ==
+		    WIM_CIPHER_TYPE_INVALID) {
+			DBG_MAC("SW crypto for cipher not installable in FW (cipher:%u)",
+				key->cipher);
 			ret = 1;
 			goto return_with_rcu_unlock;
 		}
@@ -3949,24 +4026,17 @@ static int nrc_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			}
 		}
 
-		if (sta) {
-			struct nrc_sta *i_sta = to_i_sta(sta);
-
-			if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)
-				i_sta->ptk = key;
-			else {
-				i_sta->gtk = key;
-				if (key->cipher == WLAN_CIPHER_SUITE_WEP40 ||
-				    key->cipher == WLAN_CIPHER_SUITE_WEP104)
-					i_sta->ptk = key;
-			}
-		} else
-			WARN_ON(!(vif->type == NL80211_IFTYPE_AP ||
-#if defined(CONFIG_SUPPORT_IBSS)
-				  vif->type == NL80211_IFTYPE_ADHOC ||
+		/* The RX record is published only after the FW install succeeds,
+		 * so a failed install never exposes a key mac80211 may free */
+		if (sta)
+			pub_sta = to_i_sta(sta);
+		else
+			WARN_ON_ONCE(!(vif->type == NL80211_IFTYPE_AP ||
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
+				       vif->type == NL80211_IFTYPE_ADHOC ||
 #endif
-				  vif->type == NL80211_IFTYPE_P2P_GO ||
-				  vif->type == NL80211_IFTYPE_MESH_POINT));
+				       vif->type == NL80211_IFTYPE_P2P_GO ||
+				       vif->type == NL80211_IFTYPE_MESH_POINT));
 	}
 
 	ret = nrc_wim_wlan_install_key(cmd, vif, sta, key);
@@ -3983,13 +4053,37 @@ static int nrc_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		ERR("set_key VIF%d %s PTK/%s idx=%d — EAPOL M4 TX failed",
 		    vif_id, (cmd == SET_KEY) ? "SET" : "DEL",
 		    nrc_cipher_str(key->cipher), key->keyidx);
-		ieee80211_hw_set(
-			hw, SW_CRYPTO_CONTROL); /* Disable fallback to SW */
 		ret = -EINVAL;
 		goto return_with_rcu_unlock;
 	}
 
-	key->flags |= IEEE80211_KEY_FLAG_GENERATE_IV; /* IV by the stack */
+	/* The FW answers 0 once the key is installed. Any other value must
+	 * not reach mac80211, which takes 1 as "use SW crypto" */
+	if (ret) {
+		ERR("set_key VIF%d %s %s/%s idx=%d — unexpected install result %d",
+		    vif_id, (cmd == SET_KEY) ? "SET" : "DEL",
+		    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ? "PTK" : "GTK",
+		    nrc_cipher_str(key->cipher), key->keyidx, ret);
+		ret = -EINVAL;
+		goto return_with_rcu_unlock;
+	}
+
+	/* Install succeeded: publish the key for RX (WEP sets both records) */
+	if (pub_sta) {
+		if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)
+			rcu_assign_pointer(pub_sta->ptk, key);
+		else {
+			rcu_assign_pointer(pub_sta->gtk, key);
+			if (key->cipher == WLAN_CIPHER_SUITE_WEP40 ||
+			    key->cipher == WLAN_CIPHER_SUITE_WEP104)
+				rcu_assign_pointer(pub_sta->ptk, key);
+		}
+	}
+
+	if (nrc_wim_wlan_key_host_pn(vif, key))
+		key->flags |= IEEE80211_KEY_FLAG_PUT_IV_SPACE; /* IV by tx_h_put_iv() */
+	else
+		key->flags |= IEEE80211_KEY_FLAG_GENERATE_IV; /* IV by the stack */
 	/* Check whether MMIC will be generated by HW */
 	if (nw->hdev->cap.cap_mask & WIM_SYSTEM_CAP_HWSEC_OFFL)
 		key->flags |= IEEE80211_KEY_FLAG_RESERVE_TAILROOM;
@@ -4012,8 +4106,6 @@ static void nrc_mac_channel_policy(void *data, u8 *mac,
 				   struct ieee80211_vif *vif)
 {
 	struct sk_buff *skb;
-	struct nrc_vif *i_vif;
-	struct nrc *nw;
 	struct cfg80211_chan_def *chan_to_follow =
 		(struct cfg80211_chan_def *)data;
 	struct wireless_dev *wdev;
@@ -4021,9 +4113,6 @@ static void nrc_mac_channel_policy(void *data, u8 *mac,
 
 	if (!vif)
 		return;
-
-	i_vif = to_i_vif(vif);
-	nw = i_vif->nw;
 
 	wdev = ieee80211_vif_to_wdev(vif);
 
@@ -4049,7 +4138,7 @@ static void nrc_mac_channel_policy(void *data, u8 *mac,
 		return;
 
 	nrc_mac_add_tlv_channel(skb, chan_to_follow);
-	nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 	to_i_vif(vif)->fw_channel_set = true;
 }
 
@@ -4072,17 +4161,13 @@ static int nrc_mac_roc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 
 	if (!hw->conf.chandef.chan) {
 		chandef.chan = chan;
-#ifndef CONFIG_S1G_CHANNEL
 		chandef.width = NL80211_CHAN_WIDTH_20;
-#else
-		chandef.width = NL80211_CHAN_WIDTH_1;
-#endif
 		cdef = &chandef;
 	} else
 		cdef = &hw->conf.chandef;
 
 	nrc_mac_add_tlv_channel(skb, cdef);
-	nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 
 	ieee80211_ready_on_channel(hw);
 
@@ -4113,13 +4198,6 @@ static void nrc_mac_channel_switch_beacon(struct ieee80211_hw *hw,
 					  struct ieee80211_vif *vif,
 					  struct cfg80211_chan_def *chandef)
 {
-	struct sk_buff *b;
-
-	b = ieee80211_beacon_get_template(hw, vif, NULL, vif->bss_conf.link_id);
-
-	print_hex_dump(KERN_DEBUG, "new vendor elem: ", DUMP_PREFIX_NONE, 16, 1,
-		       b->data, b->len, false);
-
 	nrc_vendor_update_beacon(hw, vif);
 	DBG_STATE("[nrc_mac_channel_switch_beacon] Update Beacon for CSA");
 }
@@ -4140,13 +4218,103 @@ static int nrc_post_channel_switch(struct ieee80211_hw *hw,
 	return 0;
 }
 
+/*
+ * A station's switch is completed by the FW (WIM_EVENT_CH_SWITCH on the
+ * count-1 beacon); if that beacon is missed the FW waits ten more beacons.
+ * Keep the count here and complete it half a beacon before the AP moves.
+ * debugfs sta_csa shows it: core/relay.py times the AP leg's CSA with it.
+ */
+static DEFINE_SPINLOCK(nrc_sta_csa_lock);
+
+static void nrc_sta_csa_note(struct nrc *nw, struct ieee80211_vif *vif,
+			     struct ieee80211_channel_switch *ch_switch)
+{
+	int i = to_i_vif(vif)->index;
+	unsigned long flags, tu;
+	u16 bi = vif->bss_conf.beacon_int;
+
+	if (i < 0 || i >= NR_NRC_VIF || !ch_switch->chandef.chan)
+		return;
+	spin_lock_irqsave(&nrc_sta_csa_lock, flags);
+	nw->sta_csa[i].active = true;
+	nw->sta_csa[i].freq = ch_switch->chandef.chan->center_freq;
+	nw->sta_csa[i].count = ch_switch->count;
+	nw->sta_csa[i].beacon_int = bi;
+	nw->sta_csa[i].at = jiffies;
+	nw->sta_csa[i].done_at = 0;
+	nw->sta_csa_index = i;
+	spin_unlock_irqrestore(&nrc_sta_csa_lock, flags);
+
+	/* the AP moves count beacon intervals after this beacon */
+	tu = ch_switch->count > 1 ? (ch_switch->count - 1) * bi + bi / 2 : 0;
+	mod_delayed_work(nw->hdev->workqueue, &nw->sta_csa_work,
+			 usecs_to_jiffies(tu * 1024));
+}
+
+bool nrc_sta_csa_get(struct nrc *nw, int index, struct nrc_sta_csa *out)
+{
+	unsigned long flags;
+
+	if (index < 0 || index >= NR_NRC_VIF)
+		return false;
+	spin_lock_irqsave(&nrc_sta_csa_lock, flags);
+	*out = nw->sta_csa[index];
+	spin_unlock_irqrestore(&nrc_sta_csa_lock, flags);
+	return out->active;
+}
+
+void nrc_sta_csa_clear(struct nrc *nw, struct ieee80211_vif *vif)
+{
+	int i = to_i_vif(vif)->index;
+	unsigned long flags;
+
+	if (i < 0 || i >= NR_NRC_VIF)
+		return;
+	spin_lock_irqsave(&nrc_sta_csa_lock, flags);
+	nw->sta_csa[i].active = false;
+	spin_unlock_irqrestore(&nrc_sta_csa_lock, flags);
+}
+
+void nrc_sta_csa_work(struct work_struct *work)
+{
+	struct nrc *nw = container_of(to_delayed_work(work), struct nrc,
+				      sta_csa_work);
+	struct ieee80211_vif *vif;
+	struct nrc_sta_csa c;
+	unsigned long flags;
+	int i = nw->sta_csa_index;
+
+	if (!nrc_sta_csa_get(nw, i, &c))
+		return; /* the FW completed it */
+	spin_lock_bh(&nw->vif_lock);
+	vif = nw->vif[i];
+	spin_unlock_bh(&nw->vif_lock);
+	if (!vif || vif->type != NL80211_IFTYPE_STATION)
+		return;
+	nrc_sta_csa_clear(nw, vif);
+	spin_lock_irqsave(&nrc_sta_csa_lock, flags);
+	nw->sta_csa[i].done_at = jiffies;
+	spin_unlock_irqrestore(&nrc_sta_csa_lock, flags);
+	DBG_STATE("switch to %u MHz: count %u ran out %u ms ago, completed by the driver",
+		  c.freq, c.count, jiffies_to_msecs(jiffies - c.at));
+	ieee80211_chswitch_done(vif, true, vif->bss_conf.link_id);
+}
+
 static void nrc_channel_switch(struct ieee80211_hw *hw,
 			       struct ieee80211_vif *vif,
 			       struct ieee80211_channel_switch *ch_switch)
 {
-	DBG_STATE("[%s, %d] waiting for count less than 1 ... (CH to %d)",
-		  __func__, __LINE__, ch_switch->chandef.chan->center_freq);
-	// ieee80211_chswitch_done(vif, true);
+	nrc_sta_csa_note(hw->priv, vif, ch_switch);
+	DBG_STATE("[%s, %d] waiting for count less than 1 ... (CH to %d, count %u, beacon %u TU)",
+		  __func__, __LINE__, ch_switch->chandef.chan->center_freq,
+		  ch_switch->count, vif->bss_conf.beacon_int);
+}
+
+static void nrc_channel_switch_rx_beacon(struct ieee80211_hw *hw,
+					 struct ieee80211_vif *vif,
+					 struct ieee80211_channel_switch *ch_switch)
+{
+	nrc_sta_csa_note(hw->priv, vif, ch_switch);
 }
 
 #ifdef CONFIG_PM
@@ -4178,6 +4346,7 @@ static int nrc_mac_resume(struct ieee80211_hw *hw)
 
 	/* Restore country code / board data after idle-mode wakeup */
 	nrc_restore_reg_domain(nw);
+	nrc_stats_refresh_tx_stats_enable(true);
 
 	DBG_STATE("[%s, L%d] Resume complete", __func__, __LINE__);
 
@@ -4193,6 +4362,8 @@ static int nrc_mac_suspend(struct ieee80211_hw *hw,
 	DBG_STATE("[%s,L%d] any:%d patterns(%p) n_patterns(%d)\n", __func__,
 		  __LINE__, wowlan->any, wowlan->patterns, wowlan->n_patterns);
 
+	/* no TX rate WIM while suspended */
+	nrc_stats_refresh_tx_stats_enable(false);
 	mutex_lock(&nw->state_mtx);
 
 	if (!NRC_PS_IS_ASLEEP(nw->hdev)) {
@@ -4203,6 +4374,9 @@ static int nrc_mac_suspend(struct ieee80211_hw *hw,
 
 out:
 	mutex_unlock(&nw->state_mtx);
+	/* a refused suspend gets no resume */
+	if (ret)
+		nrc_stats_refresh_tx_stats_enable(true);
 	DBG_STATE("[%s, L%d] Suspend complete (ret:%d)\n", __func__, __LINE__,
 		  ret);
 	return ret;
@@ -4213,28 +4387,16 @@ static u32 nrc_get_expected_throughput(struct ieee80211_hw *hw,
 				       struct ieee80211_sta *sta)
 {
 	uint32_t tput = 0;
-	struct sk_buff *skb_resp;
 	// struct nrc *nw = hw->priv;
 
 	if (!sta)
 		return 0;
 
-	if (!nrc_hal_ops_wim_request(NULL, WIM_CMD_GET_TX_STATS,
-				     (WIM_RESP_TIMEOUT * 30), false,
-				     &skb_resp)) {
-		struct wim *wim = (struct wim *)skb_resp->data;
-		struct wim_tlv *tlv = (struct wim_tlv *)(wim + 1);
-		struct nrc_tx_stats *tx_stats = (struct nrc_tx_stats *)tlv->v;
-		struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
-		INFO("mcs:%d bw:%d gi:%d", tx_stats->mcs, tx_stats->bw,
-		     tx_stats->gi);
-		if (tx_stats->bw < 3 && tx_stats->mcs < 11) {
-			nrc_stats_update_tx_stats(tx_stats);
-		}
-		/* Track WIM response SKB free with parsed cmd/event */
-		NRC_SKB_TRACK_WIM_FREE(hdev, skb_resp, wim->cmd, wim->event,
-				       true, false);
-	}
+	/*
+	 * mesh HWMP calls this under rcu_read_lock: no WIM request here (it
+	 * sleeps). Return the stored FW rate and refresh it in a work item.
+	 */
+	nrc_stats_refresh_tx_stats();
 
 	tput = nrc_stats_metric(sta->addr);
 	/* prevent overflow in mac80211 */
@@ -4414,8 +4576,8 @@ out:
 	return ret;
 }
 
-void nrc_mac_sched_scan_completed(struct ieee80211_hw *hw,
-				  struct ieee80211_vif *vif)
+static void nrc_mac_sched_scan_completed(struct ieee80211_hw *hw,
+					 struct ieee80211_vif *vif)
 {
 	struct nrc *nw = hw->priv;
 
@@ -4428,8 +4590,8 @@ void nrc_mac_sched_scan_completed(struct ieee80211_hw *hw,
 	change_scan_mode(nw, NRC_SCAN_MODE_IDLE);
 }
 
-void nrc_mac_sched_scan_results(struct ieee80211_hw *hw,
-				struct ieee80211_vif *vif)
+static void nrc_mac_sched_scan_results(struct ieee80211_hw *hw,
+				       struct ieee80211_vif *vif)
 {
 	struct nrc *nw = hw->priv;
 
@@ -4454,8 +4616,7 @@ const char *nrc_mac_get_scan_status_str(struct nrc *nw)
 {
 	return nrc_mac_scan_status_str(atomic_read(&nw->scan_mode));
 }
-
-#define HAS_CHANCTX_EMULATORS 0
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_mac_get_scan_status_str);
 
 static const struct ieee80211_ops nrc_mac80211_ops = {
 	.tx = nrc_mac_tx,
@@ -4475,15 +4636,14 @@ static const struct ieee80211_ops nrc_mac80211_ops = {
 	.start_ap = nrc_mac_start_ap,
 	.stop_ap = nrc_mac_stop_ap,
 	.wake_tx_queue = nrc_wake_tx_queue,
-#ifdef NRC_BUILD_USE_HWSCAN
 	.hw_scan = nrc_mac_hw_scan,
 	.cancel_hw_scan = nrc_mac_cancel_hw_scan,
-#endif
 	.set_key = nrc_mac_set_key,
 	.set_default_unicast_key = nrc_mac_set_default_unicast_key,
 	.sta_state = nrc_mac_sta_state,
 	.sta_pre_rcu_remove = nrc_mac_sta_pre_rcu_remove,
 	.sta_notify = nrc_mac_sta_notify,
+	.sta_set_txpwr = nrc_mac_sta_set_txpwr,
 	.set_tim = nrc_mac_set_tim,
 	.set_rts_threshold = nrc_mac_set_rts_threshold,
 	.set_frag_threshold = nrc_set_frag_threshold,
@@ -4491,32 +4651,23 @@ static const struct ieee80211_ops nrc_mac80211_ops = {
 	.get_survey = nrc_mac_get_survey,
 	.ampdu_action = nrc_mac_ampdu_action,
 	.set_bitrate_mask = nrc_mac_set_bitrate_mask,
-#ifndef NRC_BUILD_USE_HWSCAN
-	.sw_scan_start = nrc_mac_sw_scan,
-	.sw_scan_complete = nrc_mac_sw_scan_complete,
-#endif
 	.flush = nrc_mac_flush,
 	.tx_frames_pending = nrc_mac_tx_frames_pending,
 	.get_tsf = nrc_mac_get_tsf,
 	.set_tsf = nrc_mac_set_tsf,
 	.remain_on_channel = nrc_mac_roc,
 	.cancel_remain_on_channel = nrc_mac_cancel_roc,
-#ifdef CONFIG_SUPPORT_IBSS
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 	.tx_last_beacon = nrc_tx_last_beacon,
 #endif
 	.get_et_sset_count = nrc_mac_get_et_sset_count,
 	.get_et_stats = nrc_mac_get_et_stats,
 	.get_et_strings = nrc_mac_get_et_strings,
-#if HAS_CHANCTX_EMULATORS
-	.add_chanctx = ieee80211_emulate_add_chanctx,
-	.remove_chanctx = ieee80211_emulate_remove_chanctx,
-	.change_chanctx = ieee80211_emulate_change_chanctx,
-	.switch_vif_chanctx = ieee80211_emulate_switch_vif_chanctx,
-#endif
 	.channel_switch_beacon = nrc_mac_channel_switch_beacon,
 	.pre_channel_switch = nrc_pre_channel_switch,
 	.post_channel_switch = nrc_post_channel_switch,
 	.channel_switch = nrc_channel_switch,
+	.channel_switch_rx_beacon = nrc_channel_switch_rx_beacon,
 	.get_expected_throughput = nrc_get_expected_throughput,
 	.sched_scan_start = nrc_mac_sched_scan_start,
 	.sched_scan_stop = nrc_mac_sched_scan_stop,
@@ -4609,6 +4760,63 @@ static void nrc_halow_suppress_proxy_chan_flags(struct wiphy *wiphy)
 	}
 }
 
+/*
+ * S1G channels are registered under the non-S1G (2.4/5 GHz) frequency each
+ * one maps to, so the country's 5 GHz rules land on them too. In the US the
+ * channels mapped into 5470-5730 MHz (S1G 100-116) come back marked "radar
+ * detection", and hostapd then holds the AP off the air for a 60 s CAC -
+ * at start-up and after a CSA onto one of them. There is no radar
+ * detection duty in the sub-GHz band, so drop the flag again after every
+ * regulatory update (cfg80211 re-applies the flags before it calls us).
+ */
+static void nrc_reg_clear_radar(struct wiphy *wiphy)
+{
+	unsigned int band;
+	int i;
+
+	for (band = 0; band < ARRAY_SIZE(wiphy->bands); band++) {
+		struct ieee80211_supported_band *sband = wiphy->bands[band];
+
+		if (!sband)
+			continue;
+		for (i = 0; i < sband->n_channels; i++)
+			sband->channels[i].flags &= ~IEEE80211_CHAN_RADAR;
+	}
+}
+
+/*
+ * The HaLow country (nrc_country_code= at load, then the accepted hint or a
+ * sysfs write; both upper case), or NULL when the module was loaded without one ("!").
+ */
+const char *nrc_reg_param_country(struct nrc *nw)
+{
+	const char *cc = nw->params ? nw->params->nrc_country_code : NULL;
+
+	if (cc && cc[0] >= 'A' && cc[0] <= 'Z' && cc[1] >= 'A' && cc[1] <= 'Z' && !cc[2])
+		return cc;
+	return NULL;
+}
+
+/* True when a hint can be taken as the HaLow country: interface up, no link, none taken yet. */
+static bool nrc_reg_hint_acceptable(struct nrc *nw)
+{
+	struct ieee80211_vif *vif;
+	bool up = false;
+	int i;
+
+	if (nw->reg_locked)
+		return false;
+	for (i = 0; i < NR_NRC_VIF; i++) {
+		vif = nw->vif[i];
+		if (!vif || vif->type == NL80211_IFTYPE_MONITOR)
+			continue;
+		if (vif->bss_conf.enable_beacon || vif->cfg.assoc)
+			return false;
+		up = true;
+	}
+	return up;
+}
+
 static void nrc_reg_notifier(struct wiphy *wiphy,
 			     struct regulatory_request *request)
 {
@@ -4616,15 +4824,39 @@ static void nrc_reg_notifier(struct wiphy *wiphy,
 	struct nrc *nw = hw->priv;
 	struct nrc_hif_device *hdev = nw->hdev;
 	struct sk_buff *skb;
-#if defined(CONFIG_SUPPORT_BD)
+	struct regulatory_request fallback;
 	struct wim_bd_param *bd_param = NULL;
-#endif /* CONFIG_SUPPORT_BD */
-#ifdef CONFIG_S1G_CHANNEL
-	const struct s1g_channel_table *cc_table;
-#endif /* CONFIG_S1G_CHANNEL */
+	const char *cc = nrc_reg_param_country(nw);
 
-	INFO_MAC("reg_notifier: CC=%c%c initiator=%d", request->alpha2[0],
-		 request->alpha2[1], request->initiator);
+	nrc_reg_clear_radar(wiphy);
+
+	DBG_MAC("info: cfg80211 regulatory domain callback for %c%c",
+		request->alpha2[0], request->alpha2[1]);
+	DBG_MAC("request->initiator:%d", request->initiator);
+
+	if (request->initiator != NL80211_REGDOM_SET_BY_DRIVER && cc &&
+	    memcmp(request->alpha2, cc, 2) && !nrc_reg_hint_acceptable(nw)) {
+		/* Outside the start-up window it is another radio's hint (OS wpa_supplicant). */
+		INFO("regulatory: hint %c%c (initiator %d) while HaLow is not starting, using %c%c (nrc_country_code)",
+		     request->alpha2[0], request->alpha2[1], request->initiator,
+		     cc[0], cc[1]);
+		fallback = *request;
+		fallback.initiator = NL80211_REGDOM_SET_BY_DRIVER;
+		fallback.alpha2[0] = cc[0];
+		fallback.alpha2[1] = cc[1];
+		request = &fallback;
+	} else if (request->initiator != NL80211_REGDOM_SET_BY_DRIVER && cc &&
+		   request->alpha2[0] >= 'A' && request->alpha2[0] <= 'Z' &&
+		   request->alpha2[1] >= 'A' && request->alpha2[1] <= 'Z' &&
+		   nrc_reg_hint_acceptable(nw)) {
+		/* The first hint of the window is the HaLow one: it becomes the HaLow country. */
+		nw->reg_locked = true;
+		nw->params->nrc_country_code[0] = request->alpha2[0];
+		nw->params->nrc_country_code[1] = request->alpha2[1];
+		INFO("regulatory: HaLow country %c%c (initiator %d)",
+		     request->alpha2[0], request->alpha2[1], request->initiator);
+	}
+
 	nrc_cc[0] = request->alpha2[0];
 	nrc_cc[1] = request->alpha2[1];
 	nrc_cc[2] = '\0';
@@ -4641,7 +4873,6 @@ static void nrc_reg_notifier(struct wiphy *wiphy,
 		return;
 	}
 
-#if defined(CONFIG_SUPPORT_BD)
 	/**
 	 * Read board data and save buffer.
 	 * nrc_cc can be changed to EU, K1 or K2 in nrc_bd_get_tx_pwr().
@@ -4669,7 +4900,6 @@ static void nrc_reg_notifier(struct wiphy *wiphy,
 		g_bd_valid = false;
 		return;
 	}
-#endif /* defined(CONFIG_SUPPORT_BD) */
 
 	nw->alpha2[0] = request->alpha2[0];
 	nw->alpha2[1] = request->alpha2[1];
@@ -4681,23 +4911,18 @@ static void nrc_reg_notifier(struct wiphy *wiphy,
 	nrc_set_s1g_country(nrc_cc);
 
 	skb = nrc_hal_ops_wim_alloc_skb(WIM_CMD_SET, WIM_MAX_SIZE);
-#ifndef CONFIG_S1G_CHANNEL
 	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_COUNTRY_CODE, sizeof(u16),
 				    nrc_cc);
-#endif
 
-#if defined(CONFIG_SUPPORT_BD)
 	if (bd_param) {
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_BD, sizeof(*bd_param),
 					    bd_param);
 	} else {
 		ERR("fail to load board data on target");
 	}
-#endif /* defined(CONFIG_SUPPORT_BD) */
 
-	nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+	nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 
-#if defined(CONFIG_SUPPORT_BD)
 	/* BD is now in FW — unlock WLAN operations */
 	g_bd_valid = true;
 
@@ -4705,21 +4930,6 @@ static void nrc_reg_notifier(struct wiphy *wiphy,
 	if (bd_param) {
 		kfree(bd_param);
 	}
-#endif /* defined(CONFIG_SUPPORT_BD) */
-
-#ifdef CONFIG_S1G_CHANNEL
-	DBG_MAC("%s: Country: %s", __func__,
-		(char *)nrc_get_current_s1g_country());
-	cc_table = (const struct s1g_channel_table *)
-		nrc_get_current_s1g_cc_table();
-	skb = nrc_hal_ops_wim_alloc_skb(WIM_CMD_SET, WIM_MAX_SIZE);
-	nrc_hal_ops_wim_skb_add_tlv(
-		skb, WIM_TLV_CH_TABLE,
-		sizeof(struct s1g_channel_table) *
-			nrc_get_num_channels_by_current_country(),
-		(struct s1g_channel_table *)nrc_get_current_s1g_cc_table());
-	nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
-#endif /* CONFIG_S1G_CHANNEL */
 
 	nrc_halow_suppress_proxy_chan_flags(wiphy);
 }
@@ -4733,14 +4943,13 @@ static void nrc_reg_notifier(struct wiphy *wiphy,
  */
 void nrc_mac_bd_invalidate(void)
 {
-#if defined(CONFIG_SUPPORT_BD)
 	g_bd_valid = false;
 	INFO_MAC("BD invalidated — WLAN ops blocked until BD re-sent to FW");
-#endif
 }
 
 /**
  * nrc_restore_reg_domain - Re-send country code (and board data) to FW.
+ * @nw: driver instance
  *
  * After a cold FW reboot (restart_wlan, WDT recovery, idle-mode wakeup) the
  * freshly loaded firmware has no country code or channel table.  This helper
@@ -4763,7 +4972,7 @@ void nrc_restore_reg_domain(struct nrc *nw)
 	nrc_reg_notifier(nw->hw->wiphy, &request);
 }
 
-static u8 *nrc_vendor_remove(struct nrc *nw, u8 subcmd)
+static u8 *nrc_vendor_remove(struct nrc_vif *i_vif, u8 subcmd)
 {
 	u8 *pos = NULL;
 	struct sk_buff **vendor_skb_ptr = NULL;
@@ -4771,16 +4980,16 @@ static u8 *nrc_vendor_remove(struct nrc *nw, u8 subcmd)
 	if (((subcmd >= NRC_SUBCMD_ANNOUNCE1) &&
 	     (subcmd <= NRC_SUBCMD_BCAST_FOTA_4)) ||
 	    (subcmd == NRC_SUBCMD_UTC)) {
-		vendor_skb_ptr = &nw->vendor_skb_beacon;
+		vendor_skb_ptr = &i_vif->vendor_skb.beacon;
 	} else if ((subcmd >= NRC_SUBCMD_ANNOUNCE6) &&
 		   (subcmd <= NRC_SUBCMD_ANNOUNCE10)) {
-		vendor_skb_ptr = &nw->vendor_skb_probe_req;
+		vendor_skb_ptr = &i_vif->vendor_skb.probe_req;
 	} else if ((subcmd >= NRC_SUBCMD_ANNOUNCE11) &&
 		   (subcmd <= NRC_SUBCMD_ANNOUNCE15)) {
-		vendor_skb_ptr = &nw->vendor_skb_probe_rsp;
+		vendor_skb_ptr = &i_vif->vendor_skb.probe_rsp;
 	} else if ((subcmd >= NRC_SUBCMD_ANNOUNCE16) &&
 		   (subcmd <= NRC_SUBCMD_ANNOUNCE20)) {
-		vendor_skb_ptr = &nw->vendor_skb_assoc_req;
+		vendor_skb_ptr = &i_vif->vendor_skb.assoc_req;
 	}
 
 	/*
@@ -4812,8 +5021,8 @@ static u8 *nrc_vendor_remove(struct nrc *nw, u8 subcmd)
 	return pos;
 }
 
-static int nrc_vendor_update(struct nrc *nw, u8 subcmd, const u8 *data,
-			     int data_len)
+static int nrc_vendor_update(struct nrc *nw, struct nrc_vif *i_vif, u8 subcmd,
+			     const u8 *data, int data_len)
 {
 	const int OUI_LEN = 3;
 	const int MAX_DATALEN = 255;
@@ -4827,18 +5036,18 @@ static int nrc_vendor_update(struct nrc *nw, u8 subcmd, const u8 *data,
 	if ((subcmd >= NRC_SUBCMD_ANNOUNCE1 &&
 	     subcmd <= NRC_SUBCMD_BCAST_FOTA_4) ||
 	    (subcmd == NRC_SUBCMD_UTC))
-		vendor_skb_ptr = &nw->vendor_skb_beacon;
+		vendor_skb_ptr = &i_vif->vendor_skb.beacon;
 	else if (subcmd >= NRC_SUBCMD_ANNOUNCE6 &&
 		 subcmd <= NRC_SUBCMD_ANNOUNCE10)
-		vendor_skb_ptr = &nw->vendor_skb_probe_req;
+		vendor_skb_ptr = &i_vif->vendor_skb.probe_req;
 	else if (subcmd >= NRC_SUBCMD_ANNOUNCE11 &&
 		 subcmd <= NRC_SUBCMD_ANNOUNCE15)
-		vendor_skb_ptr = &nw->vendor_skb_probe_rsp;
+		vendor_skb_ptr = &i_vif->vendor_skb.probe_rsp;
 	else if (subcmd >= NRC_SUBCMD_ANNOUNCE16 &&
 		 subcmd <= NRC_SUBCMD_ANNOUNCE20)
-		vendor_skb_ptr = &nw->vendor_skb_assoc_req;
+		vendor_skb_ptr = &i_vif->vendor_skb.assoc_req;
 	else
-		WARN_ON(true);
+		WARN_ON_ONCE(true);
 
 	if (!vendor_skb_ptr)
 		return -EINVAL;
@@ -4852,19 +5061,24 @@ static int nrc_vendor_update(struct nrc *nw, u8 subcmd, const u8 *data,
 				    false, false);
 	}
 
-	// Remove old data first
-	pos = nrc_vendor_remove(nw, subcmd);
-
 	/*
 	 * One buffer holds the elements of every sub-command that shares it, so
 	 * the total can outgrow it even though each element is bounded. skb_put()
 	 * would panic the kernel on overflow, so refuse the request instead.
+	 * Check before removing, so -ENOSPC keeps the old element.
 	 */
-	if (skb_tailroom(*vendor_skb_ptr) < new_elem_len) {
+	pos = (u8 *)cfg80211_find_vendor_ie(VENDOR_OUI, subcmd,
+					    (*vendor_skb_ptr)->data,
+					    (*vendor_skb_ptr)->len);
+	if (skb_tailroom(*vendor_skb_ptr) + (pos ? pos[1] + 2 : 0) <
+	    new_elem_len) {
 		ERR("%s: vendor IE buffer full (need %d, free %d)", __func__,
 		    new_elem_len, skb_tailroom(*vendor_skb_ptr));
 		return -ENOSPC;
 	}
+
+	// Remove old data first
+	pos = nrc_vendor_remove(i_vif, subcmd);
 
 	/* Append new data */
 	pos = skb_put(*vendor_skb_ptr, new_elem_len);
@@ -4876,25 +5090,24 @@ static int nrc_vendor_update(struct nrc *nw, u8 subcmd, const u8 *data,
 	*pos++ = subcmd;
 	memcpy(pos, data, data_len);
 
-	if (nw->params->debug_level_all) {
-		print_hex_dump(KERN_DEBUG,
-			       "new vendor elem: ", DUMP_PREFIX_NONE, 16, 1,
-			       (*vendor_skb_ptr)->data, (*vendor_skb_ptr)->len,
-			       false);
-	}
+	DBG_MAC("vendor ie add: subcmd=%u len=%d total=%u data=%*ph",
+		subcmd, data_len, (*vendor_skb_ptr)->len, min(data_len, 64),
+		data);
 
 	return 0;
 }
 
-static int nrc_vendor_cmd_remove(struct wiphy *wiphy, struct wireless_dev *wdev,
-				 u8 subcmd)
+static int __nrc_vendor_cmd_remove(struct wiphy *wiphy,
+				   struct wireless_dev *wdev, u8 subcmd)
 {
 	struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wiphy);
 	struct ieee80211_vif *vif = wdev_to_ieee80211_vif(wdev);
-	struct nrc *nw = hw->priv;
+
+	if (!vif)
+		return -ENETDOWN;
 
 	/* Remove the vendor ie */
-	if (nrc_vendor_remove(nw, subcmd) == NULL)
+	if (nrc_vendor_remove(to_i_vif(vif), subcmd) == NULL)
 		return -EINVAL;
 
 	nrc_vcmd_backup_remove_entry(vif, subcmd);
@@ -4903,7 +5116,7 @@ static int nrc_vendor_cmd_remove(struct wiphy *wiphy, struct wireless_dev *wdev,
 	if ((subcmd >= NRC_SUBCMD_ANNOUNCE1 &&
 	     subcmd <= NRC_SUBCMD_BCAST_FOTA_4) ||
 	    (subcmd == NRC_SUBCMD_UTC))
-		return nrc_vendor_update_beacon(hw, vif);
+		return __nrc_vendor_update_beacon(hw, vif);
 	else if (subcmd >= NRC_SUBCMD_ANNOUNCE6 &&
 		 subcmd <= NRC_SUBCMD_ANNOUNCE10)
 		return nrc_vendor_update_probe_req(hw, vif);
@@ -4914,45 +5127,34 @@ static int nrc_vendor_cmd_remove(struct wiphy *wiphy, struct wireless_dev *wdev,
 		 subcmd <= NRC_SUBCMD_ANNOUNCE20)
 		return nrc_vendor_update_assoc_req(hw, vif);
 	else
-		WARN_ON(true);
+		WARN_ON_ONCE(true);
 
 	return -EINVAL;
 }
 
-struct timer_list remotecmd_timer;
-struct remotecmd_params remotecmd_params;
-
-static void remotecmd_callback(struct timer_list *t)
+static int nrc_vendor_cmd_remove(struct wiphy *wiphy, struct wireless_dev *wdev,
+				 u8 subcmd)
 {
-	struct wiphy *wiphy = remotecmd_params.wiphy;
-	struct wireless_dev *wdev = remotecmd_params.wdev;
-	u8 subcmd = remotecmd_params.subcmd;
-	nrc_vendor_cmd_remove(wiphy, wdev, subcmd);
+	struct nrc *nw = wiphy_to_ieee80211_hw(wiphy)->priv;
+	int ret;
+
+	mutex_lock(&nw->vendor_ie_mtx);
+	ret = __nrc_vendor_cmd_remove(wiphy, wdev, subcmd);
+	mutex_unlock(&nw->vendor_ie_mtx);
+	return ret;
 }
 
-static void remotecmd_schedule_off(struct wiphy *wiphy,
-				   struct wireless_dev *wdev, u8 subcmd,
-				   const u8 cntdwn, u16 beacon_int)
-{
-	remotecmd_params.wiphy = wiphy;
-	remotecmd_params.wdev = wdev;
-	remotecmd_params.subcmd = subcmd;
-
-	timer_setup(&remotecmd_timer, remotecmd_callback, 0);
-	mod_timer(&remotecmd_timer,
-		  jiffies + usecs_to_jiffies(beacon_int * cntdwn * 1024));
-}
-
-VCMD_BACKUP_INFO vcmd_backup_info[VIF_MAX];
-static int nrc_vcmd_backup_reinstall(u8 vif_id, struct nrc *nw)
+static VCMD_BACKUP_INFO vcmd_backup_info[VIF_MAX];
+static int __nrc_vcmd_backup_reinstall(u8 vif_id, struct nrc *nw)
 {
 	VCMD_ENTRY *cur, *next;
 	struct ieee80211_hw *hw = nw->hw;
 	struct ieee80211_vif *vif = nw->vif[vif_id];
 
+	lockdep_assert_held(&nw->vendor_ie_mtx);
+
 	if ((hw == NULL) || (vif == NULL)) {
-		DBG_MAC("%s, No hw(0x%x) and vif(0x%x) info", __func__, hw,
-			vif);
+		DBG_MAC("vcmd: no hw or vif: hw=%d vif=%d", !!hw, !!vif);
 		return -EINVAL;
 	}
 
@@ -4965,15 +5167,15 @@ static int nrc_vcmd_backup_reinstall(u8 vif_id, struct nrc *nw)
 				 list)
 	{
 		/* Update local vendor data */
-		if (nrc_vendor_update(nw, cur->subcmd, cur->data,
-				      cur->data_len) != 0) {
+		if (nrc_vendor_update(nw, to_i_vif(vif), cur->subcmd,
+				      cur->data, cur->data_len) != 0) {
 			DBG_MAC("%s, sub_cmd:%d, error: invalid arg", __func__,
 				cur->subcmd);
 			continue;
 		}
 
 		if (cur->subcmd <= NRC_SUBCMD_ANNOUNCE5)
-			nrc_vendor_update_beacon(hw, vif);
+			__nrc_vendor_update_beacon(hw, vif);
 		else if ((cur->subcmd >= NRC_SUBCMD_ANNOUNCE6) &&
 			 (cur->subcmd < NRC_SUBCMD_ANNOUNCE11))
 			nrc_vendor_update_probe_req(hw, vif);
@@ -4991,6 +5193,16 @@ static int nrc_vcmd_backup_reinstall(u8 vif_id, struct nrc *nw)
 		DBG_MAC("%s, reinstalled sub_cmd:%d", __func__, cur->subcmd);
 	}
 	return 0;
+}
+
+static int nrc_vcmd_backup_reinstall(u8 vif_id, struct nrc *nw)
+{
+	int ret;
+
+	mutex_lock(&nw->vendor_ie_mtx);
+	ret = __nrc_vcmd_backup_reinstall(vif_id, nw);
+	mutex_unlock(&nw->vendor_ie_mtx);
+	return ret;
 }
 
 static void nrc_vcmd_backup_delayed_reinstall(struct work_struct *work)
@@ -5142,29 +5354,67 @@ static int nrc_vcmd_backup_add_entry(struct ieee80211_vif *vif, u8 subcmd,
 }
 
 // extern int g_nrc_beacon_updated;
-static int nrc_vendor_cmd_append(struct wiphy *wiphy, struct wireless_dev *wdev,
-				 u8 subcmd, const void *data, int data_len)
+/* Delay of @count beacons on this vif, rounded up (one TU is 1024 us) */
+static unsigned long nrc_vendor_countdown(struct ieee80211_vif *vif,
+					  struct wireless_dev *wdev, u8 count)
+{
+	u32 beacon_int = vif->bss_conf.beacon_int;
+
+	return msecs_to_jiffies(DIV_ROUND_UP(beacon_int * count * 128, 125));
+}
+
+static int __nrc_vendor_cmd_append(struct wiphy *wiphy,
+				   struct wireless_dev *wdev, u8 subcmd,
+				   const void *data, int data_len)
 {
 	struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wiphy);
 	struct ieee80211_vif *vif = wdev_to_ieee80211_vif(wdev);
 	struct nrc *nw = hw->priv;
+	u8 count = 0;
 	int ret;
 
+	if (!vif)
+		return -ENETDOWN;
+
+	/* Keep a non-beaconing vif's buffer clean: its beacon is never sent */
+	if (nrc_vendor_is_beacon_subcmd(subcmd) && !nrc_vif_sends_beacon(vif))
+		return -EOPNOTSUPP;
+
+	/* WOWLAN_PATTERN: a count of beacons, then the element data */
+	if (subcmd == NRC_SUBCMD_WOWLAN_PATTERN) {
+		count = *(const u8 *)data;
+		data = (const u8 *)data + 1;
+		data_len--;
+	}
+
 	/* Update local vendor data */
-	ret = nrc_vendor_update(nw, subcmd, data, data_len);
+	ret = nrc_vendor_update(nw, to_i_vif(vif), subcmd, data, data_len);
 	if (ret)
 		return ret;
-	// Schedule async vendor IE removal if REMOTECMD
-	if (subcmd == NRC_SUBCMD_REMOTECMD) {
-		remotecmd_schedule_off(wiphy, wdev, subcmd, *(const u8 *)data,
-				       vif->bss_conf.beacon_int);
-	}
+	/*
+	 * Only once the element is stored, even if the beacon update below
+	 * fails. A newer pattern replaces the element, so it restarts the
+	 * countdown.
+	 */
+	if (subcmd == NRC_SUBCMD_WOWLAN_PATTERN)
+		mod_delayed_work(nw->hdev->workqueue,
+				 &to_i_vif(vif)->rm_vendor_ie_wowlan_pattern,
+				 nrc_vendor_countdown(vif, wdev, count));
+	/*
+	 * A remote command element stays for its countdown of beacons. A
+	 * newer command replaces the element, so it restarts the countdown.
+	 */
+	if (subcmd == NRC_SUBCMD_REMOTECMD)
+		mod_delayed_work(nw->hdev->workqueue,
+				 &to_i_vif(vif)->remotecmd_work,
+				 nrc_vendor_countdown(vif, wdev,
+						      *(const u8 *)data));
 
 	nrc_vcmd_backup_add_entry(vif, subcmd, data, data_len);
 
 	if ((subcmd < NRC_SUBCMD_BCAST_FOTA_1) || (subcmd == NRC_SUBCMD_UTC)) {
 		nw->debug->g_nrc_beacon_updated = 0;
-		return nrc_vendor_update_beacon(hw, vif);
+		return __nrc_vendor_update_beacon(hw, vif);
 	} else if ((subcmd >= NRC_SUBCMD_BCAST_FOTA_1) &&
 		   (subcmd < NRC_SUBCMD_ANNOUNCE6))
 		return 0;
@@ -5182,15 +5432,24 @@ static int nrc_vendor_cmd_append(struct wiphy *wiphy, struct wireless_dev *wdev,
 	}
 }
 
+static int nrc_vendor_cmd_append(struct wiphy *wiphy, struct wireless_dev *wdev,
+				 u8 subcmd, const void *data, int data_len)
+{
+	struct nrc *nw = wiphy_to_ieee80211_hw(wiphy)->priv;
+	int ret;
+
+	mutex_lock(&nw->vendor_ie_mtx);
+	ret = __nrc_vendor_cmd_append(wiphy, wdev, subcmd, data, data_len);
+	mutex_unlock(&nw->vendor_ie_mtx);
+	return ret;
+}
+
 static int nrc_vendor_cmd_wowlan_pattern(struct wiphy *wiphy,
 					 struct wireless_dev *wdev,
 					 const void *data, int data_len)
 {
 	struct sk_buff *skb;
-	struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wiphy);
-	struct nrc *nw = hw->priv;
-	const u8 *new_data = data;
-	u8 count;
+	int ret;
 
 	DBG_MAC("%s: called", __func__);
 
@@ -5198,13 +5457,11 @@ static int nrc_vendor_cmd_wowlan_pattern(struct wiphy *wiphy,
 	if (!data || data_len < 2)
 		return -EINVAL;
 
-	count = *new_data;
-	nrc_vendor_cmd_append(wiphy, wdev, NRC_SUBCMD_WOWLAN_PATTERN,
-			      new_data + 1, data_len - 1);
-
-	queue_delayed_work(nw->hdev->workqueue,
-			   &nw->rm_vendor_ie_wowlan_pattern,
-			   msecs_to_jiffies(count * nw->beacon_int));
+	/* The append also schedules the removal of the element */
+	ret = nrc_vendor_cmd_append(wiphy, wdev, NRC_SUBCMD_WOWLAN_PATTERN,
+				    data, data_len);
+	if (ret)
+		return ret;
 
 	/* Send a response to the command */
 	skb = cfg80211_vendor_cmd_alloc_reply_skb(wiphy, 10);
@@ -5738,18 +5995,98 @@ static const struct nl80211_vendor_cmd_info nrc_vendor_events[] = {
 	 .subcmd = NRC_SUBCMD_UTC},
 };
 
-void nrc_rm_vendor_ie_wowlan_pattern(struct work_struct *work)
+/*
+ * The vendor works take vendor_ie_mtx only, never the wiphy lock or
+ * state_mtx: remove_interface and the restart path cancel them
+ * synchronously while holding those.
+ */
+static void nrc_rm_vendor_ie_wowlan_pattern(struct work_struct *work)
 {
-	struct nrc *nw = container_of(work, struct nrc,
-				      rm_vendor_ie_wowlan_pattern.work);
+	struct nrc_vif *i_vif = container_of(work, struct nrc_vif,
+					     rm_vendor_ie_wowlan_pattern.work);
+	struct nrc *nw = i_vif->nw;
 
+	mutex_lock(&nw->vendor_ie_mtx);
 	/* Remove the vendor ie */
-	nrc_vendor_remove(nw, NRC_SUBCMD_WOWLAN_PATTERN);
+	nrc_vendor_remove(i_vif, NRC_SUBCMD_WOWLAN_PATTERN);
 	/* Update beacon */
-	nrc_vendor_update_beacon(nw->hw, nw->vif[0]);
+	__nrc_vendor_update_beacon(nw->hw, to_ieee80211_vif(i_vif));
+	mutex_unlock(&nw->vendor_ie_mtx);
 }
 
-void nrc_bcn_mon_timer(struct timer_list *t)
+static void nrc_vendor_remotecmd_work(struct work_struct *work)
+{
+	struct nrc_vif *i_vif = container_of(work, struct nrc_vif,
+					     remotecmd_work.work);
+	struct nrc *nw = i_vif->nw;
+
+	mutex_lock(&nw->vendor_ie_mtx);
+	if (nrc_vendor_remove(i_vif, NRC_SUBCMD_REMOTECMD))
+		__nrc_vendor_update_beacon(nw->hw, to_ieee80211_vif(i_vif));
+	mutex_unlock(&nw->vendor_ie_mtx);
+}
+
+/* Called from add_interface on a cleared vif. */
+static void nrc_vendor_vif_init(struct nrc *nw, struct nrc_vif *i_vif)
+{
+	i_vif->nw = nw;
+	INIT_DELAYED_WORK(&i_vif->rm_vendor_ie_wowlan_pattern,
+			  nrc_rm_vendor_ie_wowlan_pattern);
+	INIT_DELAYED_WORK(&i_vif->remotecmd_work, nrc_vendor_remotecmd_work);
+	i_vif->vendor_ready = true;
+}
+
+/* Safe on a vif that was never added: its driver data is still zero */
+static void nrc_vendor_vif_stop(struct nrc_vif *i_vif)
+{
+	if (!i_vif->vendor_ready)
+		return;
+	cancel_delayed_work_sync(&i_vif->rm_vendor_ie_wowlan_pattern);
+	cancel_delayed_work_sync(&i_vif->remotecmd_work);
+}
+
+/*
+ * A HW restart drops an element still waiting for its removal work: the
+ * countdown cannot be resumed, and nothing else would remove the element,
+ * as it is not backed up.
+ */
+static void nrc_vendor_timed_abort(struct nrc_vif *i_vif)
+{
+	bool wowlan, remotecmd;
+
+	if (!i_vif->vendor_ready)
+		return;
+	wowlan = cancel_delayed_work_sync(&i_vif->rm_vendor_ie_wowlan_pattern);
+	remotecmd = cancel_delayed_work_sync(&i_vif->remotecmd_work);
+
+	mutex_lock(&i_vif->nw->vendor_ie_mtx);
+	if (wowlan)
+		nrc_vendor_remove(i_vif, NRC_SUBCMD_WOWLAN_PATTERN);
+	if (remotecmd)
+		nrc_vendor_remove(i_vif, NRC_SUBCMD_REMOTECMD);
+	mutex_unlock(&i_vif->nw->vendor_ie_mtx);
+}
+
+static void nrc_vendor_skb_free(struct nrc *nw, struct sk_buff **skb)
+{
+	if (!*skb)
+		return;
+	NRC_SKB_TRACK_FREE(nw->hdev, *skb, HIF_TYPE_FRAME, false, false);
+	*skb = NULL;
+}
+
+/* Called from remove_interface, after nrc_vendor_vif_stop() */
+static void nrc_vendor_vif_free(struct nrc *nw, struct nrc_vif *i_vif)
+{
+	mutex_lock(&nw->vendor_ie_mtx);
+	nrc_vendor_skb_free(nw, &i_vif->vendor_skb.beacon);
+	nrc_vendor_skb_free(nw, &i_vif->vendor_skb.probe_req);
+	nrc_vendor_skb_free(nw, &i_vif->vendor_skb.probe_rsp);
+	nrc_vendor_skb_free(nw, &i_vif->vendor_skb.assoc_req);
+	mutex_unlock(&nw->vendor_ie_mtx);
+}
+
+static void nrc_bcn_mon_timer(struct timer_list *t)
 {
 	struct nrc_vif *i_vif = from_timer(i_vif, t, bcn_mon_timer);
 	struct nrc *nw = i_vif->nw;
@@ -5760,24 +6097,24 @@ void nrc_bcn_mon_timer(struct timer_list *t)
 			i_vif->index);
 		return;
 	}
-	if (nw->params->disable_cqm_on_scan) {
+	if (NRC_DISABLE_CQM_ON_SCAN ||
+	    atomic_read(&nw->scan_mode) == NRC_SCAN_MODE_IDLE) {
 		ieee80211_beacon_loss(to_ieee80211_vif(i_vif));
 	} else {
-		if (atomic_read(&nw->scan_mode) == NRC_SCAN_MODE_IDLE) {
-			ieee80211_beacon_loss(to_ieee80211_vif(i_vif));
-		} else {
-			DBG_MAC("VIF%d in scan state, delay beacon loss event",
-				i_vif->index);
-			i_vif->is_bcn_timeout = true;
-			mod_timer(&i_vif->bcn_mon_timer,
-				  jiffies + msecs_to_jiffies(
-						    i_vif->beacon_timeout));
-		}
+		DBG_MAC("VIF%d in scan state, delay beacon loss event",
+			i_vif->index);
+		i_vif->is_bcn_timeout = true;
+		mod_timer(&i_vif->bcn_mon_timer,
+			  jiffies + msecs_to_jiffies(i_vif->beacon_timeout));
 	}
 }
 
 /**
- * nrc_hw_register - initialize struct ieee80211_hw instance
+ * nrc_register_hw - initialize struct ieee80211_hw instance
+ * @nw: driver instance
+ * @hdev: HIF device
+ *
+ * Return: 0 on success, negative errno on failure.
  */
 int nrc_register_hw(struct nrc *nw, struct nrc_hif_device *hdev)
 {
@@ -5794,7 +6131,7 @@ int nrc_register_hw(struct nrc *nw, struct nrc_hif_device *hdev)
 
 	for (i = 0; i < NR_NRC_VIF; i++) {
 		if (!hdev->has_macaddr[i])
-			set_mac_address(&hdev->mac_addr[i], i);
+			set_random_mac_address(&hdev->mac_addr[i], i);
 	}
 
 	SET_IEEE80211_PERM_ADDR(hw, hdev->mac_addr[0].addr);
@@ -5805,8 +6142,9 @@ int nrc_register_hw(struct nrc *nw, struct nrc_hif_device *hdev)
 	DBG_MAC("IEEE80211 registered with %d addresses:",
 		hw->wiphy->n_addresses);
 	for (i = 0; i < hw->wiphy->n_addresses; i++) {
-		const char *source = hdev->has_macaddr[i] ? "from FW/chip" :
-							    "host-generated";
+		const char *source = hdev->has_macaddr[i] ?
+					     "from macaddr=/sysconfig" :
+					     "random";
 		DBG_MAC("  Address[%d]: %pM (%s)", i,
 			hw->wiphy->addresses[i].addr, source);
 	}
@@ -5822,16 +6160,16 @@ int nrc_register_hw(struct nrc *nw, struct nrc_hif_device *hdev)
 #ifdef CONFIG_MAC80211_MESH
 		BIT(NL80211_IFTYPE_MESH_POINT) |
 #endif
-#if !defined(CONFIG_S1G_CHANNEL)
-#ifdef CONFIG_SUPPORT_P2P
 		BIT(NL80211_IFTYPE_P2P_CLIENT) | BIT(NL80211_IFTYPE_P2P_GO) |
 		BIT(NL80211_IFTYPE_P2P_DEVICE) |
-#endif
-#endif /* CONFIG_S1G_CHANNEL */
-#if defined(CONFIG_SUPPORT_IBSS)
+#if IS_ENABLED(CONFIG_NRC7394_IBSS)
 		BIT(NL80211_IFTYPE_ADHOC) |
 #endif
 		BIT(NL80211_IFTYPE_MONITOR);
+	if (hw->wiphy->interface_modes & BIT(NL80211_IFTYPE_AP)) {
+		hw->wiphy->interface_modes |= BIT(NL80211_IFTYPE_AP_VLAN);
+		hw->wiphy->software_iftypes |= BIT(NL80211_IFTYPE_AP_VLAN);
+	}
 	/* Ensure at least 1 queue is set for basic operation */
 	hw->queues = nw->hdev->hw_queues;
 	DBG_MAC("Setting hw->queues to %d (nw->hdev->hw_queues=%d)", hw->queues,
@@ -5856,43 +6194,18 @@ int nrc_register_hw(struct nrc *nw, struct nrc_hif_device *hdev)
 	ieee80211_hw_set(hw, SIGNAL_DBM);
 	ieee80211_hw_set(hw, SUPPORTS_PER_STA_GTK);
 	ieee80211_hw_set(hw, SINGLE_SCAN_ON_ALL_BANDS);
-#ifdef CONFIG_USE_MONITOR_VIF
 	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
-#endif
 	ieee80211_hw_set(hw, CONNECTION_MONITOR);
+	/* Only a FW built with the cap applies it; else nl80211 rejects the command. */
+	if (nw->hdev->cap.cap_mask & WIM_SYSTEM_CAP_STA_TXPWR)
+		wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_STA_TX_PWR);
 
 	if (nw->params->power_save >= NRC_PS_MODEMSLEEP) {
 		ieee80211_hw_set(hw, SUPPORTS_PS);
 
-		/*
-		 * Dynamic PS timer: controls idle-to-sleep transition.
-		 * Currently all PS modes use driver-managed timer unconditionally.
-		 * If per-mode control is needed later, enable NRC_PS_PER_MODE_DYN
-		 * to restore the original mode-based logic.
-		 */
-#if defined(NRC_PS_PER_MODE_DYN)
-		/* Per-mode dynamic PS: only enable for specific conditions */
-		if (nw->params->power_save >= NRC_PS_DEEPSLEEP_TIM) {
-			nw->hdev->ps.supports_dynamic_ps = true;
-			ieee80211_hw_set(hw, SUPPORTS_DYNAMIC_PS);
-		}
-#else
-		/* All PS modes: always use driver-managed dynamic PS timer */
-		nw->hdev->ps.supports_dynamic_ps = true;
+		/* All PS modes use the driver-managed dynamic PS timer */
 		ieee80211_hw_set(hw, SUPPORTS_DYNAMIC_PS);
-#endif
-
-		/* Initialize dynamic PS timer (checks supports_dynamic_ps internally) */
 		nrc_ps_dyn_init(nw);
-
-		/*
-		 * PS_NULLFUNC_STACK: mac80211 handles nullfunc frames
-		 * Only set when nullfunc_enable=1 AND not NonTIM mode
-		 */
-		if (nw->params->nullfunc_enable &&
-		    nw->params->power_save < NRC_PS_DEEPSLEEP_NONTIM) {
-			ieee80211_hw_set(hw, PS_NULLFUNC_STACK);
-		}
 	}
 
 	hw->wiphy->flags |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
@@ -5915,30 +6228,10 @@ int nrc_register_hw(struct nrc *nw, struct nrc_hif_device *hdev)
 		NL80211_PROBE_RESP_OFFLOAD_SUPPORT_WPS2 |
 		NL80211_PROBE_RESP_OFFLOAD_SUPPORT_WPS2 |
 		NL80211_PROBE_RESP_OFFLOAD_SUPPORT_P2P;
-#ifdef CONFIG_S1G_CHANNEL
-	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_SCAN_FREQ_KHZ);
-#endif
 	for (band = NL80211_BAND_2GHZ; band < NUM_NL80211_BANDS; band++) {
 		sband = &nw->bands[band];
 
 		switch (band) {
-#if defined(CONFIG_S1G_CHANNEL)
-		case NL80211_BAND_S1GHZ:
-			memcpy(&sband->s1g_cap, &nrc_s1g_cap,
-			       sizeof(sband->s1g_cap));
-			init_s1g_channels(nw);
-			sband->channels = nrc_channels_s1ghz;
-			sband->n_channels =
-				nrc_get_num_channels_by_current_country();
-			DBG_MAC("sband->n_channels:%d", sband->n_channels);
-			sband->bitrates = nrc_rates;
-			sband->n_bitrates = ARRAY_SIZE(nrc_rates);
-			sband->band = NL80211_BAND_S1GHZ;
-			sband->ht_cap.ht_supported = true;
-			hw->wiphy->bands[band] = sband;
-			//continue;
-			break;
-#else
 		case NL80211_BAND_5GHZ:
 			if (!(nw->hdev->cap.cap_mask &
 			      WIM_SYSTEM_CAP_CHANNEL_5G))
@@ -5987,7 +6280,6 @@ int nrc_register_hw(struct nrc *nw, struct nrc_hif_device *hdev)
 			sband->ht_cap.ampdu_density =
 				IEEE80211_HT_MPDU_DENSITY_8;
 			break;
-#endif /* CONFIG_S1G_CHANNEL */
 		default:
 			continue;
 		}
@@ -6002,6 +6294,8 @@ int nrc_register_hw(struct nrc *nw, struct nrc_hif_device *hdev)
 
 	hw->wiphy->cipher_suites = nrc_cipher_supported;
 	hw->wiphy->n_cipher_suites = ARRAY_SIZE(nrc_cipher_supported);
+	/* mac80211 reads this on every set_key failure: no silent SW fallback */
+	ieee80211_hw_set(hw, SW_CRYPTO_CONTROL);
 
 	hw->extra_tx_headroom =
 		(sizeof(struct hif) + sizeof(struct frame_hdr) + 32);
@@ -6015,8 +6309,9 @@ int nrc_register_hw(struct nrc *nw, struct nrc_hif_device *hdev)
 	hw->wiphy->vendor_events = nrc_vendor_events;
 	hw->wiphy->n_vendor_events = ARRAY_SIZE(nrc_vendor_events);
 
-	hw->wiphy->regulatory_flags = REGULATORY_CUSTOM_REG |
-				      WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
+	/* WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL is a wiphy->flags bit, set above */
+	/* Own regdom: another radio's country (onboard Wi-Fi) must not reach HaLow. */
+	hw->wiphy->regulatory_flags = REGULATORY_WIPHY_SELF_MANAGED;
 
 #ifdef CONFIG_PM
 	if (nw->hdev->wowlan_pattern_num) { /* if configured */
@@ -6025,18 +6320,15 @@ int nrc_register_hw(struct nrc *nw, struct nrc_hif_device *hdev)
 	hw->wiphy->wowlan = &nrc_wowlan_support;
 #endif
 
-	wiphy_apply_custom_regulatory(hw->wiphy, &mac80211_regdom);
 	nw->alpha2[0] = '9';
 	nw->alpha2[1] = '9';
 
-#if defined(CONFIG_SUPPORT_BD)
 	/*
 	 * BD is not in FW at init — it is sent by nrc_reg_notifier() when
 	 * a valid country code is received.  Keep g_bd_valid = false until
 	 * the first successful nrc_reg_notifier() call sets it to true.
 	 */
 	g_bd_valid = false;
-#endif
 
 	if (nrc_mac_is_s1g(nw->hdev)) {
 		/*this is only for 802.11ah*/
@@ -6079,6 +6371,17 @@ int nrc_register_hw(struct nrc *nw, struct nrc_hif_device *hdev)
 		return ret;
 	}
 
+	/* A self-managed wiphy has no regdom until set; sync so hostapd sees the channels. */
+	/* cfg80211 asserts both the RTNL and the wiphy lock here */
+	rtnl_lock();
+	wiphy_lock(hw->wiphy);
+	ret = regulatory_set_wiphy_regd_sync(hw->wiphy,
+		(struct ieee80211_regdomain *)&mac80211_regdom);
+	wiphy_unlock(hw->wiphy);
+	rtnl_unlock();
+	if (ret)
+		WARN_MAC("regulatory_set_wiphy_regd failed (%d)", ret);
+
 	DBG_STATE("registered network device %s", wiphy_name(hw->wiphy));
 
 	return 0;
@@ -6103,11 +6406,14 @@ void nrc_unregister_hw(struct nrc *nw)
 		for (i = 0; i < NR_NRC_VIF; i++) {
 			if (nw->vif[i] &&
 			    nw->vif[i]->type == NL80211_IFTYPE_STATION)
-				del_timer(&to_i_vif(nw->vif[i])->bcn_mon_timer);
+				del_timer_sync(&to_i_vif(nw->vif[i])->bcn_mon_timer);
 		}
 	}
 
 	ieee80211_unregister_hw(nw->hw);
+	/* on the system workqueue: must not outlive the module */
+	cancel_delayed_work_sync(&nw->ap_tsf_work);
+	nrc_stats_refresh_tx_stats_enable(false);
 	SET_IEEE80211_DEV(nw->hw, NULL);
 	nrc_hal_ops_tx_cleanup_queues();
 
@@ -6121,7 +6427,7 @@ void nrc_mac_clean_txq(struct nrc *nw)
 	nrc_cleanup_txq_all(nw);
 }
 
-void nrc_mac_flush_txq(struct nrc *nw)
+static void nrc_mac_flush_txq(struct nrc *nw)
 {
 	nrc_flush_txq(nw);
 }
@@ -6164,7 +6470,7 @@ void nrc_send_beacon_loss(struct nrc *nw)
 	spin_unlock_bh(&nw->vif_lock);
 }
 
-void nrc_cleanup_ba_session_sta(void *data, struct ieee80211_sta *sta)
+static void nrc_cleanup_ba_session_sta(void *data, struct ieee80211_sta *sta)
 {
 	int i;
 
@@ -6175,13 +6481,13 @@ void nrc_cleanup_ba_session_sta(void *data, struct ieee80211_sta *sta)
 	//nrc_init_sta_ba_session(sta);
 }
 
-void nrc_cleanup_ba_session_vif(struct nrc *nw, struct ieee80211_vif *vif)
+static void nrc_cleanup_ba_session_vif(struct nrc *nw, struct ieee80211_vif *vif)
 {
 	ieee80211_iterate_stations_atomic(nw->hw, nrc_cleanup_ba_session_sta,
 					  (void *)vif);
 }
 
-void nrc_cleanup_ba_session_all(struct nrc *nw)
+static void nrc_cleanup_ba_session_all(struct nrc *nw)
 {
 	int i;
 
@@ -6190,17 +6496,13 @@ void nrc_cleanup_ba_session_all(struct nrc *nw)
 	}
 }
 
-char *nrc_idle_mode_get_state_str(struct nrc *nw)
-{
-	return nrc_idle_mode_get_state(nw) ? "IDLE" : "NO IDLE";
-}
-
 bool nrc_idle_mode_get_state(struct nrc *nw)
 {
 	return nw->hdev->params->idle_mode && nw->idle_state &&
 	       !nrc_has_associated_sta_vif(nw) &&
 	       (atomic_read(&nw->scan_mode) != NRC_SCAN_MODE_ACTIVE_SCANNING);
 }
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_idle_mode_get_state);
 
 void nrc_idle_mode_set_state(struct nrc *nw, bool enable)
 {
@@ -6210,11 +6512,5 @@ void nrc_idle_mode_set_state(struct nrc *nw, bool enable)
 	DBG_STATE("%s: enable = %d", __FUNCTION__, enable);
 	nw->idle_state = enable;
 }
+EXPORT_SYMBOL_IF_WLAN_EXT(nrc_idle_mode_set_state);
 
-/*
- * Explicit STA handler array
- */
-const struct nrc_sta_handler nrc_sta_handlers[] = {
-	{.sta_state = sta_h_bss_max_idle_period},
-};
-const int nrc_sta_handlers_count = ARRAY_SIZE(nrc_sta_handlers);

@@ -14,7 +14,103 @@
 #include "nrc-hal-core-interface.h"
 #include "nrc-wim-wlan.h"
 
-//#define DEBUG_APF
+/*
+ * ===========================================================================
+ * APF (Android Packet Filter) Operations
+ * ===========================================================================
+ */
+
+static int nrc_apf_wim_get_enable(struct nrc_hif_device *hdev, int *enable)
+{
+	int ret;
+
+	if (!enable) {
+		ERR_WLAN("Invalid enable pointer");
+		return -EINVAL;
+	}
+
+	ret = nrc_wim_wlan_get(hdev, NULL, WIM_TLV_APF_ENABLE, NULL, 0, enable,
+			       sizeof(*enable), WIM_RESP_TIMEOUT);
+	if (ret)
+		ERR_WLAN("Failed to get APF enable: %d", ret);
+	return ret;
+}
+
+static int nrc_apf_wim_set_enable(struct nrc_hif_device *hdev, int enable)
+{
+	struct sk_buff *req_skb;
+
+	req_skb = nrc_hal_ops_wim_alloc_skb_vif(0, WIM_CMD_SET,
+						tlv_len(sizeof(int)));
+	nrc_hal_ops_wim_skb_add_tlv(req_skb, WIM_TLV_APF_ENABLE, sizeof(int),
+				    &enable);
+
+	return nrc_hal_ops_wim_send(req_skb, GFP_KERNEL);
+}
+
+/* Return: the APF version, or (u32)-1 on failure */
+static u32 nrc_apf_wim_get_version(struct nrc_hif_device *hdev)
+{
+	u32 version = -1;
+	int ret;
+
+	ret = nrc_wim_wlan_get(hdev, NULL, WIM_TLV_APF_VERSION, NULL, 0,
+			       &version, sizeof(version), WIM_RESP_TIMEOUT);
+	if (ret)
+		ERR_WLAN("Failed to get APF version: %d", ret);
+	return version;
+}
+
+/* Return: the APF program size limit, or (u32)-1 on failure */
+static u32 nrc_apf_wim_get_maxlen(struct nrc_hif_device *hdev)
+{
+	u32 maxlen = -1;
+	int ret;
+
+	ret = nrc_wim_wlan_get(hdev, NULL, WIM_TLV_APF_MAXLEN, NULL, 0, &maxlen,
+			       sizeof(maxlen), WIM_RESP_TIMEOUT);
+	if (ret)
+		ERR_WLAN("Failed to get APF maxlen: %d", ret);
+	return maxlen;
+}
+
+static int nrc_apf_wim_set_packet_filter(struct nrc_hif_device *hdev,
+					 u8 *program, size_t len)
+{
+	struct sk_buff *skb;
+
+	skb = nrc_hal_ops_wim_alloc_skb_vif(0, WIM_CMD_SET, tlv_len(len));
+	nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_APF_SET_FILTER, len, program);
+
+	return nrc_hal_ops_wim_send(skb, GFP_KERNEL);
+}
+
+static int nrc_apf_wim_get_packet_filter(struct nrc_hif_device *hdev,
+					 u32 src_offset, u8 *host_dst, u32 len)
+{
+	u64 param;
+	int ret;
+
+	if (len > WIM_MAX_SIZE) {
+		ERR_WLAN("Filter length (%u) exceeds WIM size (%zu)", len,
+			 WIM_MAX_SIZE);
+		return -EMSGSIZE;
+	}
+
+	if (!host_dst) {
+		ERR_WLAN("Invalid host_dst pointer");
+		return -EINVAL;
+	}
+
+	param = (u64)src_offset << 32 | len;
+
+	ret = nrc_wim_wlan_get(hdev, NULL, WIM_TLV_APF_GET_FILTER, &param,
+			       sizeof(param), host_dst, len,
+			       WIM_RESP_TIMEOUT * 10);
+	if (ret)
+		ERR_WLAN("Failed to get packet filter: %d", ret);
+	return ret;
+}
 
 static int nrc_apf_wake_target(struct nrc *nw)
 {
@@ -62,7 +158,7 @@ int nrc_apf_set_enable(struct nrc *nw, int enable)
 		return -EOPNOTSUPP;
 	}
 
-	ret = nrc_wim_wlan_apf_set_enable(nw->hdev, enable);
+	ret = nrc_apf_wim_set_enable(nw->hdev, enable);
 
 	return ret;
 }
@@ -75,7 +171,7 @@ int nrc_apf_get_enable(struct nrc *nw, int *enable)
 		return -EOPNOTSUPP;
 	}
 
-	ret = nrc_wim_wlan_apf_get_enable(nw->hdev, enable);
+	ret = nrc_apf_wim_get_enable(nw->hdev, enable);
 
 	return ret;
 }
@@ -88,7 +184,7 @@ int nrc_apf_get_version(struct nrc *nw)
 		return -EOPNOTSUPP;
 	}
 
-	ret = nrc_wim_wlan_apf_get_version(nw->hdev);
+	ret = nrc_apf_wim_get_version(nw->hdev);
 
 	return ret;
 }
@@ -97,7 +193,7 @@ int nrc_apf_get_maxlen(struct nrc *nw)
 {
 	int ret;
 
-	ret = nrc_wim_wlan_apf_get_maxlen(nw->hdev);
+	ret = nrc_apf_wim_get_maxlen(nw->hdev);
 
 	return ret;
 }
@@ -112,6 +208,10 @@ int nrc_apf_set_packet_filter(struct nrc *nw, u8 *program, size_t len)
 	}
 
 	max_len = nrc_apf_get_maxlen(nw);
+	/* maxlen <= 0 is "unsupported" (or a rejected read); it must not
+	 * reach the unsigned comparison below as a huge value */
+	if (max_len <= 0)
+		return -EOPNOTSUPP;
 
 	if (len > max_len) {
 		ERR("The length value(%zu) exceeds the filter size(%d)",
@@ -119,7 +219,7 @@ int nrc_apf_set_packet_filter(struct nrc *nw, u8 *program, size_t len)
 		return -EMSGSIZE;
 	}
 
-	ret = nrc_wim_wlan_apf_set_packet_filter(nw->hdev, program, len);
+	ret = nrc_apf_wim_set_packet_filter(nw->hdev, program, len);
 	if (ret)
 		return ret;
 
@@ -145,6 +245,10 @@ int nrc_apf_read_packet_filter(struct nrc *nw, u32 src_offset, u8 *host_dst,
 	}
 
 	max_len = nrc_apf_get_maxlen(nw);
+	/* maxlen <= 0 is "unsupported" (or a rejected read); it must not
+	 * reach the unsigned comparison below as a huge value */
+	if (max_len <= 0)
+		return -EOPNOTSUPP;
 
 	if (src_offset >= max_len) {
 		ERR("The offset value(%u) exceeds the filter size(%u)",
@@ -163,8 +267,9 @@ int nrc_apf_read_packet_filter(struct nrc *nw, u32 src_offset, u8 *host_dst,
 			read = remain;
 		}
 
-		ret = nrc_wim_wlan_apf_get_packet_filter(
-			nw->hdev, src_offset + offset, host_dst + offset, read);
+		ret = nrc_apf_wim_get_packet_filter(nw->hdev,
+						    src_offset + offset,
+						    host_dst + offset, read);
 		if (ret) {
 			goto done;
 		}
@@ -190,14 +295,15 @@ static ssize_t nrc_apf_cap_version_read(struct file *file,
 	if (*ppos != 0) {
 		return 0;
 	}
-	text = kmalloc(text_size, GFP_KERNEL);
-	if (!text) {
-		return -ENOMEM;
-	}
-
 	ret = nrc_apf_wake_target(nw);
 	if (ret)
 		return ret;
+
+	text = kmalloc(text_size, GFP_KERNEL);
+	if (!text) {
+		ret = -ENOMEM;
+		goto done;
+	}
 
 	version = nrc_apf_get_version(nw);
 	if (version <= 0) {
@@ -229,6 +335,7 @@ static ssize_t nrc_apf_cap_version_write(struct file *file,
 }
 
 static const struct file_operations nrc_apf_cap_version_ops = {
+	.owner = THIS_MODULE,
 	.read = nrc_apf_cap_version_read,
 	.write = nrc_apf_cap_version_write,
 	.open = simple_open,
@@ -248,15 +355,15 @@ static ssize_t nrc_apf_cap_maxlen_read(struct file *file, char __user *user_buf,
 	if (*ppos != 0) {
 		return 0;
 	}
+	ret = nrc_apf_wake_target(nw);
+	if (ret)
+		return ret;
+
 	text = kmalloc(text_size, GFP_KERNEL);
 	if (!text) {
 		ret = -ENOMEM;
 		goto done;
 	}
-
-	ret = nrc_apf_wake_target(nw);
-	if (ret)
-		return ret;
 
 	maxlen = nrc_apf_get_maxlen(nw);
 	if (maxlen <= 0) {
@@ -288,6 +395,7 @@ static ssize_t nrc_apf_cap_maxlen_write(struct file *file,
 }
 
 static const struct file_operations nrc_apf_cap_maxlen_ops = {
+	.owner = THIS_MODULE,
 	.read = nrc_apf_cap_maxlen_read,
 	.write = nrc_apf_cap_maxlen_write,
 	.open = simple_open,
@@ -314,6 +422,9 @@ static ssize_t nrc_apf_set_packet_filter_write(struct file *file,
 	if (*ppos != 0) {
 		return 0;
 	}
+	/* too long, as nrc_apf_set_packet_filter() says past the FW limit */
+	if (len > MAX_APF_LEN)
+		return -EMSGSIZE;
 
 	ret = nrc_apf_wake_target(nw);
 	if (ret)
@@ -326,11 +437,6 @@ static ssize_t nrc_apf_set_packet_filter_write(struct file *file,
 	}
 
 	ret = simple_write_to_buffer(text, len, ppos, buf, len);
-
-#ifdef DEBUG_APF
-	print_hex_dump(KERN_DEBUG, "prog: ", DUMP_PREFIX_OFFSET, 16, 1, text,
-		       len, false);
-#endif
 
 	if (len == 1 && text[0] == '\n') { /* echo > /sys/xx */
 		ret = nrc_apf_set_packet_filter(nw, text, 0);
@@ -354,14 +460,15 @@ done:
 }
 
 static const struct file_operations nrc_apf_set_packet_filter_ops = {
+	.owner = THIS_MODULE,
 	.read = nrc_apf_set_packet_filter_read,
 	.write = nrc_apf_set_packet_filter_write,
 	.open = simple_open,
 	.llseek = default_llseek,
 };
 
-u32 apf_read_offset;
-u32 apf_read_len;
+static u32 apf_read_offset;
+static u32 apf_read_len;
 
 static ssize_t nrc_apf_read_packet_filter_read(struct file *file,
 					       char __user *user_buf,
@@ -393,11 +500,6 @@ static ssize_t nrc_apf_read_packet_filter_read(struct file *file,
 		goto done;
 	}
 
-#ifdef DEBUG_APF
-	print_hex_dump(KERN_DEBUG, "data: ", DUMP_PREFIX_OFFSET, 16, 1, text,
-		       ret, false);
-#endif
-
 	ret = simple_read_from_buffer(user_buf, count, ppos, text, ret);
 
 done:
@@ -412,6 +514,7 @@ static ssize_t nrc_apf_read_packet_filter_write(struct file *file,
 						size_t count, loff_t *ppos)
 {
 	char buf[16];
+	u32 offset, len;
 	int ret;
 
 	if (count >= sizeof(buf))
@@ -425,11 +528,16 @@ static ssize_t nrc_apf_read_packet_filter_write(struct file *file,
 	else
 		buf[count] = '\0';
 
-	ret = sscanf(buf, "%u %u", &apf_read_offset, &apf_read_len);
+	ret = sscanf(buf, "%u %u", &offset, &len);
 	if (ret != 2) {
 		ERR("Invalid format, expected format 'offset len'");
 		return -EINVAL;
 	}
+	/* the bounds of the netlink read request */
+	if (offset > MAX_APF_LEN || len > MAX_APF_LEN)
+		return -EINVAL;
+	apf_read_offset = offset;
+	apf_read_len = len;
 
 	DBG_STATE("APF read (offset: %u, len: %u)", apf_read_offset,
 		  apf_read_len);
@@ -438,6 +546,7 @@ static ssize_t nrc_apf_read_packet_filter_write(struct file *file,
 }
 
 static const struct file_operations nrc_apf_read_packet_filter_ops = {
+	.owner = THIS_MODULE,
 	.read = nrc_apf_read_packet_filter_read,
 	.write = nrc_apf_read_packet_filter_write,
 	.open = simple_open,

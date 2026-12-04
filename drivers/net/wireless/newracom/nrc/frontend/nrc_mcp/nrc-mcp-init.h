@@ -24,13 +24,6 @@ struct mcp_priv;
  */
 struct mcp_priv *nrc_mcp_get_device(void);
 
-/**
- * nrc_mcp_is_initialized - Check if MCP module is initialized
- *
- * Returns: true if initialized, false otherwise
- */
-bool nrc_mcp_is_initialized(void);
-
 /* ===========================================================================
  * MCP Callback Functions
  * =========================================================================== */

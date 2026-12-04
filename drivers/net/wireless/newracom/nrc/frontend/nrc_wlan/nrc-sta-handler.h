@@ -28,8 +28,4 @@ struct nrc_sta_handler {
 			 enum ieee80211_sta_state new_state);
 };
 
-/* Handler arrays - defined in nrc-mac80211.c */
-extern const struct nrc_sta_handler nrc_sta_handlers[];
-extern const int nrc_sta_handlers_count;
-
 #endif /* _NRC_STA_HANDLER_H_ */

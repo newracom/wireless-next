@@ -31,6 +31,7 @@ enum nrc_hal_event_type {
 	NRC_HAL_EVT_TARGET_NOTI_TWT_SERVICE, /* TWT service notification */
 	NRC_HAL_EVT_TARGET_NOTI_TWT_QUIET, /* TWT quiet notification */
 	NRC_HAL_EVT_RECOVERY_TRIGGER, /* SW error recovery trigger */
+	NRC_HAL_EVT_PS_SLEEP_NOW, /* SP ended: the frontend makes its PS mode request now */
 
 	NRC_HAL_EVT_MAX
 };
@@ -57,6 +58,28 @@ typedef int (*nrc_hal_callback_fn)(struct nrc_hal_event_data *event);
 int nrc_hal_register_callback(enum nrc_frontend_type type,
 			      nrc_hal_callback_fn callback);
 int nrc_hal_unregister_callback(enum nrc_frontend_type type);
+
+/*
+ * A frontend attaches to the HAL through these ops: attach runs when both the
+ * HAL is attached to the device and the frontend is registered, whichever
+ * comes last, and detach before either goes away. Frontends attach in
+ * enum order (WLAN first) and detach in reverse; each also works alone.
+ * Both run under the HAL's frontend lock, so they must not call back into
+ * nrc_hal_(un)register_frontend(). An attach failure at registration fails
+ * the registration; one when the device appears leaves that frontend
+ * unattached until it is reloaded or the device is attached again.
+ */
+struct nrc_hif_device;
+
+struct nrc_hal_frontend_ops {
+	int (*attach)(struct nrc_hif_device *hdev);
+	void (*detach)(struct nrc_hif_device *hdev);
+};
+
+int nrc_hal_register_frontend(enum nrc_frontend_type type,
+			      const struct nrc_hal_frontend_ops *ops);
+void nrc_hal_unregister_frontend(enum nrc_frontend_type type,
+				 const struct nrc_hal_frontend_ops *ops);
 
 /* HAL Event Trigger (internal use) */
 int nrc_hal_trigger_event(struct nrc_hal_event_data *event);

@@ -17,6 +17,7 @@
 
 /* Common directory headers - Interfaces */
 #include "nrc-hal-core-interface.h"
+#include "nrc-layers.h"
 
 /* Local module headers */
 #include "nrc-mcp-init.h"
@@ -29,16 +30,12 @@
 /* Global MCP device */
 static struct mcp_priv *g_mcp_dev = NULL;
 
-/* Virtual device for MCP module logging */
-static struct device *g_mcp_virtual_dev = NULL;
-
-static struct mcp_priv *nrc_mcp_alloc(struct device *dev,
-				      struct nrc_hif_device *hdev)
+static struct mcp_priv *nrc_mcp_alloc(struct nrc_hif_device *hdev)
 {
 	struct mcp_priv *mcp;
 
-	if (!dev || !hdev) {
-		ERR("Invalid device or HIF device");
+	if (!hdev) {
+		ERR("Invalid HIF device");
 		return NULL;
 	}
 
@@ -48,7 +45,6 @@ static struct mcp_priv *nrc_mcp_alloc(struct device *dev,
 		return NULL;
 	}
 
-	mcp->dev = dev;
 	mcp->hdev = hdev;
 
 	mcp->params = hdev->params;
@@ -75,59 +71,20 @@ struct mcp_priv *nrc_mcp_get_device(void)
 	return g_mcp_dev;
 }
 
-bool nrc_mcp_is_initialized(void)
+/* Attach to the HAL: runs from nrc_hal_register_frontend() or HAL attach */
+static int nrc_mcp_attach(struct nrc_hif_device *hdev)
 {
-	return g_mcp_dev != NULL;
-}
-
-static int nrc_mcp_module_init(void)
-{
-	struct nrc_hal_ops *hal_ops;
-	struct nrc_hif_device *hdev;
 	int ret;
 
-
-	/* Initialize debug system early */
-	nrc_dbg_init(NULL); /* Device will be set later when available */
-
-	/* Check if HAL is available */
-	if (!nrc_hal_core_is_init()) {
-		ERR("HAL core not initialized");
-		return -ENODEV;
-	}
-
-	/* Get HAL operations */
-	hal_ops = nrc_hal_core_get_ops();
-	if (!hal_ops) {
-		ERR("HAL operations not available");
-		return -ENODEV;
-	}
-
-	/* Get HIF device from HAL */
-	hdev = nrc_hal_core_get_hdev();
-	if (!hdev) {
-		ERR("HIF device not available");
-		return -ENODEV;
-	}
-
-	/* Create virtual device for MCP logging */
-	g_mcp_virtual_dev = root_device_register("nrc-mcp");
-	if (IS_ERR(g_mcp_virtual_dev)) {
-		ERR("Failed to register virtual device");
-		g_mcp_virtual_dev = NULL;
-		/* Continue without virtual device */
-	}
+	/* Log through the HIF (SPI) device */
+	nrc_dbg_init(hdev->dev);
 
 	/* 1. Allocate MCP device structure */
-	g_mcp_dev = nrc_mcp_alloc(nrc_hal_core_get_dev(), hdev);
+	g_mcp_dev = nrc_mcp_alloc(hdev);
 	if (!g_mcp_dev) {
 		ERR("Failed to allocate MCP device");
-		ret = -ENOMEM;
-		goto err_unregister_dev;
+		return -ENOMEM;
 	}
-
-	/* Update debug system to use MCP virtual device */
-	nrc_debug_dev = g_mcp_virtual_dev;
 
 	/* Initialize MCP callback system */
 	ret = nrc_mcp_callback_init();
@@ -144,7 +101,7 @@ static int nrc_mcp_module_init(void)
 	}
 
 	/* 3. Initialize netlink interface */
-	ret = netlink_driver_init(hdev);
+	ret = nrc_mcp_netlink_driver_init(hdev);
 	if (ret) {
 		ERR("Failed to initialize netlink interface: %d", ret);
 		goto err_cleanup_hal;
@@ -166,42 +123,51 @@ static int nrc_mcp_module_init(void)
 	return 0;
 
 err_cleanup_netlink:
-	netlink_driver_exit();
+	/* As on exit: the HAL's events stop before the netlink families they
+	 * are relayed to are removed. */
+	nrc_mcp_callback_cleanup();
+	nrc_mcp_netlink_driver_exit();
+	nrc_hal_core_nw_cleanup(hdev, NULL);
+	goto err_free_mcp;
 err_cleanup_hal:
 	nrc_hal_core_nw_cleanup(hdev, NULL);
 err_cleanup_callback:
 	nrc_mcp_callback_cleanup();
 err_free_mcp:
+	/* The callback was live on the paths that reach here through a
+	 * cleanup label, so the HAL may have created station-table entries
+	 * before the failure. The normal flush is in nrc_mcp_exit_debugfs(),
+	 * which these paths never reach; call it now (the events are already
+	 * stopped). debugfs itself was never set up here, so this only
+	 * flushes the table. */
+	nrc_mcp_exit_debugfs(g_mcp_dev);
 	nrc_mcp_free(g_mcp_dev);
 	g_mcp_dev = NULL;
-err_unregister_dev:
-	if (g_mcp_virtual_dev) {
-		root_device_unregister(g_mcp_virtual_dev);
-		g_mcp_virtual_dev = NULL;
-	}
 	return ret;
 }
 
-static void nrc_mcp_module_exit(void)
+/* Detach from the HAL, before it or this module goes away */
+static void nrc_mcp_detach(struct nrc_hif_device *hdev)
 {
-	struct nrc_hif_device *hdev = nrc_hal_core_get_hdev();
+	/* Stop the HAL's events first: its RX handler relays frames to the
+	 * netlink families removed below, and it also re-populates the
+	 * station table that nrc_mcp_exit_debugfs() flushes - so a frame or
+	 * slot-presence event arriving between the flush and this cleanup
+	 * would re-create an entry that then leaks at rmmod. Unregistering
+	 * waits for a handler still running; frames that arrive from here on
+	 * are dropped by the HAL. */
+	nrc_mcp_callback_cleanup();
 
-
-	/* Cleanup debugfs */
+	/* Cleanup debugfs (also flushes the now-quiet station table) */
 	if (g_mcp_dev) {
 		nrc_mcp_exit_debugfs(g_mcp_dev);
 	}
 
 	/* Cleanup netlink interface */
-	netlink_driver_exit();
+	nrc_mcp_netlink_driver_exit();
 
 	/* Cleanup HAL core resources */
-	if (hdev) {
-		nrc_hal_core_nw_cleanup(hdev, NULL);
-	}
-
-	/* Cleanup callback system */
-	nrc_mcp_callback_cleanup();
+	nrc_hal_core_nw_cleanup(hdev, NULL);
 
 	/* Free MCP device */
 	if (g_mcp_dev) {
@@ -209,37 +175,28 @@ static void nrc_mcp_module_exit(void)
 		g_mcp_dev = NULL;
 	}
 
-	/* Log cleanup before unregistering device (INFO uses device pointer) */
 	INFO("NRC MCP Module cleaned up");
-
-	/* Unregister virtual device */
-	if (g_mcp_virtual_dev) {
-		root_device_unregister(g_mcp_virtual_dev);
-		g_mcp_virtual_dev = NULL;
-	}
 }
+
+static const struct nrc_hal_frontend_ops nrc_mcp_fe_ops = {
+	.attach = nrc_mcp_attach,
+	.detach = nrc_mcp_detach,
+};
 
 /**
  * nrc_mcp_init - Initialize NRC MCP module
  *
  * Returns: 0 on success, negative error code on failure
  */
-static int __init nrc_mcp_init(void)
+int __init nrc_mcp_init(void)
 {
-	return nrc_mcp_module_init();
+	return nrc_hal_register_frontend(NRC_FRONTEND_MCP, &nrc_mcp_fe_ops);
 }
 
 /**
  * nrc_mcp_exit - Cleanup NRC MCP module
  */
-static void __exit nrc_mcp_exit(void)
+void nrc_mcp_exit(void)
 {
-	nrc_mcp_module_exit();
+	nrc_hal_unregister_frontend(NRC_FRONTEND_MCP, &nrc_mcp_fe_ops);
 }
-
-module_init(nrc_mcp_init);
-module_exit(nrc_mcp_exit);
-
-MODULE_AUTHOR("Newracom, Inc.(http://www.newracom.com)");
-MODULE_LICENSE("Dual BSD/GPL");
-MODULE_DESCRIPTION("Newracom MCP driver");

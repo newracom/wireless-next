@@ -69,7 +69,12 @@ static inline const char *nrc_fw_state_str(enum NRC_FW_STATE state)
  * - 3:   Transitional state (Starting up, control traffic only)
  * - 4-5: Active/Operational states (Full capability)
  *
- * @NRC_DRV_INIT:   [Level 0] Initial state, hardware not yet initialized.
+ * @NRC_DRV_INIT:   [Level 0] HAL not started: no RX thread/IRQ and no
+ *                  WIM_CMD_START. Entered on HIF allocation, in
+ *                  nrc_hal_fw_init(), at the end of nrc_nw_stop() and when
+ *                  nrc_nw_start() fails; left only by nrc_nw_start()
+ *                  (-> START). FW may or may not be on the chip (see
+ *                  nrc_fw.loaded).
  * @NRC_DRV_REBOOT: [Level 1] WDT recovery in progress (blocks new requests).
  * @NRC_DRV_STOP:   [Level 2] Shutdown in progress (blocks all new requests).
  * @NRC_DRV_START:  [Level 3] Startup in progress, loading firmware/config.
@@ -114,6 +119,19 @@ static inline const char *nrc_drv_state_str(enum NRC_DRV_STATE state)
 #define RX_SLOT			1
 #define TX_SLOT_SIZE		456
 #define RX_SLOT_SIZE		492
+
+/* TX slots the target grants at most: the NRC7394 firmware arms no more
+ * than 32 RX descriptors (RXQUE_MAX; the 5291-family firmware arms 16),
+ * so this is the credit the host starts from after a reset and the most
+ * slots one frame can ever be sent in. Sizing it per chip is deferred. */
+#define TX_SLOT_NUM_MAX		32
+
+/* The longest HIF payload the firmware will accept. It drops any MPDU
+ * whose HIF len exceeds MAX_MPDU (hal/nrc7394/hal_cspi.c, and the
+ * 5291-family hal_cspi.c the same), so a longer frame is only partly
+ * rejected downstream after the host has already committed slots to it.
+ * The host caps against this instead. */
+#define NRC_HIF_MAX_FRAME_LEN	3895
 
 /* Slot index types */
 #define SLOT_HEAD		0

@@ -5,21 +5,10 @@ ccflags-y += -DNRC_DBG_PREFIX=nrc_wlan_
 
 obj-$(CONFIG_NRC7394) += nrc_wlan.o
 
-nrc_wlan-y := nrc-mac80211.o \
-	      nrc-mac80211-twt.o \
-	      nrc-twt-sched.o \
-	      nrc-trx.o \
-	      mac80211-ext.o \
-	      nrc-netlink.o \
-	      nrc-s1g.o \
-	      nrc-stats.o \
-	      nrc-pm.o \
-	      nrc-ps.o \
-	      nrc-debug.o \
-	      nrc-wlan-callback.o \
-	      nrc-wlan-post-init.o \
-	      nrc-wlan-params.o \
-	      nrc-wlan-hal-init.o \
-	      nrc-wlan-init.o \
-	      nrc-apf.o \
-	      nrc-wim-wlan.o
+# Objects of this layer, with the interface of the WLAN extension when it
+# is built (objs.mk, shared with assembly/layers.mk)
+nrc_layer_dir := $(dir $(lastword $(MAKEFILE_LIST)))
+include $(nrc_layer_dir)objs.mk
+nrc_wlan-y := $(NRC_WLAN_OBJS) nrc-wlan-module.o
+
+obj-$(CONFIG_NRC7394_WLAN_EXT) += ext/

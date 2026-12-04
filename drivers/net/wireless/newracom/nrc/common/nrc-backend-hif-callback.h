@@ -40,7 +40,6 @@ enum nrc_backend_event_type {
 	NRC_BACKEND_EVT_TX_COMPLETE, /* TX complete */
 	NRC_BACKEND_EVT_ERROR, /* Error occurred */
 	NRC_BACKEND_EVT_RESET_TX, /* TX reset required */
-	NRC_BACKEND_EVT_RESET_RX, /* RX reset required */
 
 	/* Backend-specific device notification events */
 	NRC_BACKEND_EVT_TARGET_NOTI_WDT_EXPIRED, /* Watchdog timer expired */
@@ -54,6 +53,7 @@ enum nrc_backend_event_type {
 	NRC_BACKEND_EVT_TARGET_NOTI_BEACON_UPDATED, /* Beacon updated notification */
 	NRC_BACKEND_EVT_TARGET_NOTI_FW_ENTER_TO_PS, /* Firmware entering power save */
 	NRC_BACKEND_EVT_TARGET_NOTI_PS_READY, /* Power save ready notification */
+	NRC_BACKEND_EVT_FW_LOST, /* No FW running on the chip (sys reg check) */
 
 	NRC_BACKEND_EVT_MAX
 };
@@ -77,6 +77,7 @@ int nrc_spi_trigger_event(struct nrc_spi_event_data *event);
 
 /* Backend-HAL Interface Functions */
 void nrc_backend_set_hal_core_refs(struct nrc_hif_device *hdev);
+void nrc_backend_clear_hal_core_refs(struct nrc_hif_device *hdev);
 
 /**
  * nrc_spi_target_noti_to_event - Convert TARGET_NOTI to backend event type

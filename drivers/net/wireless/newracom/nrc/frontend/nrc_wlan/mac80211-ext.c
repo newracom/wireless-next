@@ -20,7 +20,7 @@
 #include "nrc-mac80211.h"
 
 /**
- * ieee80211_find_all_sta() - finds a sta which has not been uploaded.
+ * nrc_find_all_sta() - finds a sta which has not been uploaded.
  *
  * @vif: pointers to vif currently being searched against.
  * @addr: sta address
@@ -32,9 +32,11 @@
  * NOTE:
  * - This function should be called under RCU lock, and the resulting
  *   pointer is only valid under RCU lock as well.
+ *
+ * Return: the station, or NULL if none matches @addr.
  */
-struct ieee80211_sta *ieee80211_find_all_sta(struct ieee80211_vif *vif,
-					     u8 *addr)
+struct ieee80211_sta *nrc_find_all_sta(struct ieee80211_vif *vif,
+				       u8 *addr)
 {
 	struct ieee80211_sta *sta;
 	struct nrc_vif *i_vif = to_i_vif(vif);
@@ -63,11 +65,11 @@ out:
 	return sta;
 }
 
-u8 *ieee80211_append_ie(struct sk_buff *skb, u8 eid, u8 len)
+u8 *nrc_append_ie(struct sk_buff *skb, u8 eid, u8 len)
 {
 	u8 *pos;
 
-	if (WARN_ON(skb_tailroom(skb) < len + 2))
+	if (skb_tailroom(skb) < len + 2)
 		return NULL;
 
 	pos = skb_put(skb, len + 2);
@@ -77,9 +79,9 @@ u8 *ieee80211_append_ie(struct sk_buff *skb, u8 eid, u8 len)
 	return pos;
 }
 
-struct sk_buff *ieee80211_deauth_get(struct ieee80211_hw *hw, u8 *da, u8 *sa,
-				     u8 *bssid, __le16 reason,
-				     struct ieee80211_sta *sta, bool tosta)
+struct sk_buff *nrc_deauth_get(struct ieee80211_hw *hw, u8 *da, u8 *sa,
+			       u8 *bssid, __le16 reason,
+			       struct ieee80211_sta *sta, bool tosta)
 {
 	struct nrc *nw = hw->priv;
 	struct sk_buff *skb;
@@ -121,8 +123,10 @@ struct sk_buff *ieee80211_deauth_get(struct ieee80211_hw *hw, u8 *da, u8 *sa,
 	  PMF Deauth (RX): MAC HDR (24B) + CCMP(8B) + REASON(2B) + MIC (8B)
 	  PMF Deauth (TX): MAC HDR (24B) + CCMP(8B) + REASON(2B) */
 	skb = dev_alloc_skb(hw->extra_tx_headroom + 26 + ccmp_mic_len);
-	if (!skb)
+	if (!skb) {
+		DBG_MAC("%s: deauth skb allocation failed for %pM", __func__, da);
 		return NULL;
+	}
 	/* Track FRAME SKB allocation (TX/RX path) for deauth frame */
 	NRC_SKB_TRACK_ALLOC(nw->hdev, skb, HIF_TYPE_FRAME, !tosta, false);
 
@@ -150,10 +154,14 @@ struct sk_buff *ieee80211_deauth_get(struct ieee80211_hw *hw, u8 *da, u8 *sa,
 		*reason_code = reason;
 
 		if (tosta) {
+			/* The caller holds RCU through TX submission. */
 			txi = IEEE80211_SKB_CB(skb);
-			if (txi) {
-				txi->control.hw_key = i_sta->ptk;
-				//DBG_MAC("%s: set txi", __func__);
+			txi->control.hw_key = rcu_dereference(i_sta->ptk);
+			if (!txi->control.hw_key) {
+				DBG_MAC("%s: no PTK for protected deauth to %pM",
+					__func__, da);
+				dev_kfree_skb(skb);
+				return NULL;
 			}
 			goto complete;
 		}
@@ -171,21 +179,20 @@ struct sk_buff *ieee80211_deauth_get(struct ieee80211_hw *hw, u8 *da, u8 *sa,
 	status->flag |= RX_FLAG_PN_VALIDATED;
 
 complete:
-#ifdef CONFIG_S1G_CHANNEL
-	status = IEEE80211_SKB_RXCB(skb);
-	status->band = nw->band;
-#endif /* #ifdef CONFIG_S1G_CHANNEL */
 
 	return skb;
 }
 
 /**
- * ieee80211_iterate_netdev - iterate active net_device
+ * nrc_iterate_active_netdev - iterate active net_device
+ * @hw: the hardware
+ * @iterator: called for each running net_device of @hw
+ * @data: passed to @iterator
  */
-void ieee80211_iterate_active_netdev(struct ieee80211_hw *hw,
-				     void (*iterator)(void *data,
-						      struct net_device *dev),
-				     void *data)
+void nrc_iterate_active_netdev(struct ieee80211_hw *hw,
+			       void (*iterator)(void *data,
+						struct net_device *dev),
+			       void *data)
 {
 	struct net_device *dev = NULL;
 

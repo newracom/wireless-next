@@ -8,6 +8,7 @@
 /* Linux kernel headers */
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <asm/unaligned.h>
 
 /* Linux networking headers */
 #include <net/mac80211.h>
@@ -33,7 +34,7 @@
 
 /* Local module headers */
 #include "nrc-mac80211.h"
-#include "nrc-netlink.h"
+#include "nrc-wlan-ext.h"
 #include "nrc-ps.h"
 #include "nrc-twt-sched.h"
 #include "nrc-wlan-callback.h"
@@ -41,19 +42,17 @@
 #include "nrc-wlan-hal-init.h"
 #include "nrc-wim-wlan.h"
 
+static int nrc_wlan_handle_reg_notifier(struct nrc_hal_event_data *event);
+
 /* Forward declarations */
 static int nrc_wlan_hal_callback_handler(struct nrc_hal_event_data *hal_event);
 static int nrc_wlan_handle_wim_event(struct nrc_hal_event_data *event);
 static int nrc_wlan_handle_fw_ready_from_wdt(struct nrc_hal_event_data *event);
 static int nrc_wlan_handle_wdt_expired(struct nrc_hal_event_data *event);
 static int nrc_wlan_handle_ps_enter_failed(struct nrc_hal_event_data *event);
-static int nrc_wlan_handle_twt_service(struct nrc_hal_event_data *event);
-static int nrc_wlan_handle_twt_quiet(struct nrc_hal_event_data *event);
 static int
 nrc_wlan_handle_ps_dyn_start_custom_timeout(struct nrc_hal_event_data *event);
-#ifdef CONFIG_SUPPORT_RECOVERY
 static int nrc_wlan_handle_recovery_trigger(struct nrc_hal_event_data *event);
-#endif
 
 /**
  * nrc_wlan_handle_spi_irq - Handle SPI interrupt event
@@ -61,7 +60,7 @@ static int nrc_wlan_handle_recovery_trigger(struct nrc_hal_event_data *event);
  *
  * Returns: 0 on success, negative error code on failure
  */
-int nrc_wlan_handle_spi_irq(struct nrc_hal_event_data *event)
+static int nrc_wlan_handle_spi_irq(struct nrc_hal_event_data *event)
 {
 	if (!event) {
 		ERR("Invalid event data for SPI IRQ");
@@ -81,28 +80,33 @@ int nrc_wlan_handle_spi_irq(struct nrc_hal_event_data *event)
  *
  * Returns: 0 on success, negative error code on failure
  */
-int nrc_wlan_handle_rx_ready(struct nrc_hal_event_data *event)
+static int nrc_wlan_handle_rx_ready(struct nrc_hal_event_data *event)
 {
 	struct sk_buff *skb;
 	struct hif *hif;
 	struct nrc_hif_device *hdev;
 	struct nrc *nw;
 
-	nw = nrc_wlan_get_nw();
-	if (!nw) {
-		ERR("No nw available");
-		return -EINVAL;
-	}
-	hdev = nw->hdev;
-
 	if (!event || !event->data) {
 		ERR("Invalid event data for RX ready");
 		return -EINVAL;
 	}
 
+	/* The event hands the skb over: every path below frees it or
+	 * passes it on, the refusals included. */
 	skb = (struct sk_buff *)event->data;
-	if (!skb || skb->len < sizeof(struct hif)) {
+
+	nw = nrc_wlan_get_nw();
+	if (!nw) {
+		ERR("No nw available");
+		NRC_SKB_TRACK_FREE(NULL, skb, HIF_TYPE_FRAME, true, false);
+		return -EINVAL;
+	}
+	hdev = nw->hdev;
+
+	if (skb->len < sizeof(struct hif)) {
 		ERR("Invalid SKB in RX ready event");
+		NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_FRAME, true, false);
 		return -EINVAL;
 	}
 
@@ -112,8 +116,6 @@ int nrc_wlan_handle_rx_ready(struct nrc_hal_event_data *event)
 	       nrc_hif_type_str(hif->type), hif->type,
 	       nrc_hif_subtype_str(hif->type, hif->subtype), hif->subtype,
 	       hif->len, skb->len);
-
-	WARN_ON(skb->len != hif->len + sizeof(*hif));
 
 	if (NRC_HIF_DRV_STATE(hdev) < NRC_DRV_START) {
 		ERR("WLAN RX: Driver not ready (state=%d), dropping packet\n",
@@ -136,10 +138,10 @@ int nrc_wlan_handle_rx_ready(struct nrc_hal_event_data *event)
 		break;
 
 	case HIF_TYPE_LOG:
-		nrc_netlink_rx(nw, skb, hif->subtype);
+		nrc_wlan_notify_ext_log_rx(nw, skb, hif->subtype);
 		break;
 
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 	case HIF_TYPE_LOOPBACK:
 		/* Error drop: Loopback packets should not be forwarded to WLAN */
 		NRC_SKB_TRACK_FREE(hdev, skb, HIF_TYPE_LOOPBACK, true, false);
@@ -163,7 +165,7 @@ int nrc_wlan_handle_rx_ready(struct nrc_hal_event_data *event)
  *
  * Returns: 0 on success, negative error code on failure
  */
-int nrc_wlan_handle_tx_complete(struct nrc_hal_event_data *event)
+static int nrc_wlan_handle_tx_complete(struct nrc_hal_event_data *event)
 {
 	if (!event) {
 		ERR("Invalid event data for TX complete");
@@ -179,7 +181,7 @@ int nrc_wlan_handle_tx_complete(struct nrc_hal_event_data *event)
  *
  * Returns: 0 on success, negative error code on failure
  */
-int nrc_wlan_handle_error(struct nrc_hal_event_data *event)
+static int nrc_wlan_handle_error(struct nrc_hal_event_data *event)
 {
 	if (!event) {
 		ERR("Invalid event data for error");
@@ -197,7 +199,6 @@ int nrc_wlan_handle_error(struct nrc_hal_event_data *event)
  */
 static int nrc_wlan_handle_connection_loss(struct nrc_hal_event_data *event)
 {
-	struct nrc_hif_device *hdev;
 	struct nrc *nw;
 	int i;
 
@@ -206,7 +207,6 @@ static int nrc_wlan_handle_connection_loss(struct nrc_hal_event_data *event)
 		ERR("No nw available");
 		return -EINVAL;
 	}
-	hdev = nw->hdev;
 
 	if (!event) {
 		ERR("Invalid event for connection loss");
@@ -256,7 +256,7 @@ static int nrc_wlan_handle_wake_done(struct nrc_hal_event_data *event)
 	/* Re-send country code / board data to FW after wakeup */
 	nrc_restore_reg_domain(nw);
 
-	/* Restart dynamic PS timer (function checks supports_dynamic_ps internally) */
+	/* Restart the dynamic PS timer (a no-op without dynamic PS) */
 	nrc_ps_dyn_start(nw, 0, NRC_PS_REASON_TARGET_FW_READY);
 
 	if (!ieee80211_hw_check(nw->hw, SUPPORTS_PS)) {
@@ -390,6 +390,8 @@ nrc_wlan_handle_ps_dyn_start_custom_timeout(struct nrc_hal_event_data *event)
 /**
  * nrc_wlan_handle_kick_txq - Handle TX queue kick request from HAL
  * @event: HAL event data containing network device pointer
+ *
+ * Return: 0, or -EINVAL on invalid event data.
  */
 static int nrc_wlan_handle_kick_txq(struct nrc_hal_event_data *event)
 {
@@ -410,6 +412,8 @@ static int nrc_wlan_handle_kick_txq(struct nrc_hal_event_data *event)
 /**
  * nrc_wlan_handle_cleanup_txq_all - Handle cleanup all TX queues request from HAL
  * @event: HAL event data containing network device pointer
+ *
+ * Return: 0, or -EINVAL on invalid event data.
  */
 static int nrc_wlan_handle_cleanup_txq_all(struct nrc_hal_event_data *event)
 {
@@ -443,21 +447,16 @@ static int nrc_wlan_handle_cleanup_txq_all(struct nrc_hal_event_data *event)
 /**
  * nrc_wlan_handle_free_skb - Handle nrc_hif_free_skb from HAL
  * @event: HAL event data containing network device pointer
+ *
+ * Return: 0, or -EINVAL on invalid event data.
  */
 static int nrc_wlan_handle_free_skb(struct nrc_hal_event_data *event)
 {
 	struct sk_buff *skb;
 	struct ieee80211_tx_info *txi;
-	struct hif *hif;
-	struct frame_hdr *fh;
 	bool ack = true;
-	struct nrc *nw;
+	struct nrc *nw = nrc_wlan_get_nw();
 	struct nrc_hif_device *hdev;
-
-	if (!nrc_wlan_is_initialized()) {
-		ERR("WLAN not initialized");
-		return -EINVAL;
-	}
 
 	nw = nrc_wlan_get_nw();
 	if (!nw || !nw->hdev) {
@@ -471,14 +470,22 @@ static int nrc_wlan_handle_free_skb(struct nrc_hal_event_data *event)
 		return -EINVAL;
 	}
 
+	/* The skb is ours from here: report it to mac80211 or free it */
 	skb = (struct sk_buff *)event->data;
-	if (!skb || skb->len < sizeof(struct hif)) {
+
+	if (!nrc_wlan_is_initialized() || !nw || !nw->hdev || !nw->hw) {
+		ERR("WLAN not initialized");
+		dev_kfree_skb_any(skb);
+		return -EINVAL;
+	}
+	hdev = nw->hdev;
+
+	if (skb->len < sizeof(struct hif)) {
 		ERR("Invalid SKB in event");
+		dev_kfree_skb_any(skb);
 		return -EINVAL;
 	}
 
-	hif = (void *)skb->data;
-	fh = (struct frame_hdr *)(hif + 1);
 	txi = IEEE80211_SKB_CB(skb);
 
 	ieee80211_tx_info_clear_status(txi);
@@ -488,7 +495,7 @@ static int nrc_wlan_handle_free_skb(struct nrc_hal_event_data *event)
 	/* Peel out our headers */
 	skb_pull(skb, hdev->fw.info.tx_head_size);
 
-	ieee80211_tx_status_irqsafe(hdev->nw->hw, skb);
+	ieee80211_tx_status_irqsafe(nw->hw, skb);
 
 	return 0;
 }
@@ -555,17 +562,22 @@ static int nrc_wlan_hal_callback_handler(struct nrc_hal_event_data *hal_event)
 	case NRC_HAL_EVT_FREE_SKB:
 		ret = nrc_wlan_handle_free_skb(hal_event);
 		break;
+	/* PS on the TWT schedule is the HAL's (nrc_ps_twt_sp) */
 	case NRC_HAL_EVT_TARGET_NOTI_TWT_SERVICE:
-		ret = nrc_wlan_handle_twt_service(hal_event);
+		DBG_PS("TARGET_NOTI_TWT_SERVICE");
+		ret = 0;
 		break;
 	case NRC_HAL_EVT_TARGET_NOTI_TWT_QUIET:
-		ret = nrc_wlan_handle_twt_quiet(hal_event);
+		DBG_PS("TARGET_NOTI_TWT_QUIET");
+		ret = 0;
 		break;
-#ifdef CONFIG_SUPPORT_RECOVERY
+	case NRC_HAL_EVT_PS_SLEEP_NOW:
+		nrc_ps_dyn_now(nrc_wlan_get_nw());
+		ret = 0;
+		break;
 	case NRC_HAL_EVT_RECOVERY_TRIGGER:
 		ret = nrc_wlan_handle_recovery_trigger(hal_event);
 		break;
-#endif
 	default:
 		ERR("Unknown HAL event type %d", hal_event->type);
 		ret = -EINVAL;
@@ -592,7 +604,30 @@ static void nrc_wim_event_enqueue(struct nrc *nw, struct ieee80211_vif *vif,
 	w->data = data;
 	INIT_WORK(&w->work, handler);
 
+	if (!nw->hdev->event_workqueue) {
+		ERR("Event workqueue not available");
+		kfree(w);
+		return;
+	}
 	queue_work(nw->hdev->event_workqueue, &w->work);
+}
+
+static bool _nrc_vif_csa_active(struct ieee80211_vif *vif)
+{
+	return vif->bss_conf.csa_active;
+}
+
+static bool _nrc_has_ap_vif(struct nrc *nw)
+{
+	bool ap = false;
+	int i;
+
+	spin_lock_bh(&nw->vif_lock);
+	for (i = 0; i < ARRAY_SIZE(nw->vif); i++)
+		if (nw->vif[i] && nw->vif[i]->type == NL80211_IFTYPE_AP)
+			ap = true;
+	spin_unlock_bh(&nw->vif_lock);
+	return ap;
 }
 
 /**
@@ -692,6 +727,25 @@ static int nrc_wlan_handle_wim_event(struct nrc_hal_event_data *hal_event)
 	case WIM_EVENT_CH_SWITCH:
 		DBG_MAC("WLAN: Processing WIM_EVENT_CH_SWITCH");
 		if (vif) {
+			struct nrc_sta_csa c;
+			int idx = to_i_vif(vif)->index;
+			bool noted = nrc_sta_csa_get(nw, idx, &c);
+
+			nrc_sta_csa_clear(nw, vif);
+			/* FW's late done (count+10 BIs) after the driver finished it */
+			if (!noted && c.done_at &&
+			    time_before(jiffies, c.done_at + msecs_to_jiffies(
+						12 * c.beacon_int * 1024 / 1000))) {
+				DBG_MAC("late FW switch done after the driver's, ignored");
+				break;
+			}
+			/* relay uplink: FW saw a CSA mac80211 missed, rescan instead */
+			if (vif->type == NL80211_IFTYPE_STATION &&
+			    _nrc_has_ap_vif(nw) && !_nrc_vif_csa_active(vif)) {
+				WRN("CSA done but STA not switching: connection loss");
+				ieee80211_connection_loss(vif);
+				break;
+			}
 			ieee80211_chswitch_done(vif, true,
 						vif->bss_conf.link_id);
 		}
@@ -722,6 +776,39 @@ static int nrc_wlan_handle_wim_event(struct nrc_hal_event_data *hal_event)
 		}
 		break;
 
+	case WIM_EVENT_DCS_SWITCH_REQ:
+		/* validate before reading: n_tlvs, and the TLV fits the skb */
+		if (wim->n_tlvs >= 1 &&
+		    skb->len >= sizeof(*wim) + sizeof(struct wim_tlv) +
+					sizeof(u16)) {
+			struct wim_tlv *tlv = (struct wim_tlv *)wim->payload;
+
+			if (tlv->t == WIM_TLV_DCS_CHANNEL &&
+			    tlv->l >= sizeof(u16)) {
+				u16 ch = get_unaligned_le16(tlv->v);
+				u16 vif_id = (hif->vifindex != -1) ?
+						     hif->vifindex : 0;
+
+				DBG_MAC("dcs switch req: proxy ch %u vif %u", ch,
+					vif_id);
+				nrc_wlan_notify_ext_dcs_switch(nw, ch, vif_id);
+			}
+		}
+		break;
+
+	case WIM_EVENT_CHMGR_RELAY:
+		if (wim->n_tlvs >= 1 &&
+		    skb->len >= sizeof(*wim) + sizeof(struct wim_tlv) +
+					ETH_ALEN) {
+			struct wim_tlv *tlv = (struct wim_tlv *)wim->payload;
+
+			if (tlv->t == WIM_TLV_MACADDR && tlv->l >= ETH_ALEN) {
+				DBG_MAC("chmgr off: relay %pM below", tlv->v);
+				nrc_wlan_notify_ext_chmgr_relay(nw, tlv->v);
+			}
+		}
+		break;
+
 	default:
 		DBG_MAC("WLAN: Unknown WIM event 0x%x forwarded from HAL",
 			event_type);
@@ -745,7 +832,7 @@ static int nrc_wlan_handle_wim_event(struct nrc_hal_event_data *hal_event)
  *
  * Returns: 0 on success, negative error code on failure
  */
-int nrc_wlan_handle_reg_notifier(struct nrc_hal_event_data *event)
+static int nrc_wlan_handle_reg_notifier(struct nrc_hal_event_data *event)
 {
 	struct nrc *nw = nrc_hal_core_get_nw();
 
@@ -783,70 +870,6 @@ int nrc_wlan_callback_init(void)
 void nrc_wlan_callback_cleanup(void)
 {
 	nrc_hal_unregister_callback(NRC_FRONTEND_WLAN);
-}
-
-/**
- * nrc_wlan_handle_twt_service - Handle TWT service event
- * @event: HAL event data containing TWT service information
- *
- * Returns: 0 on success, negative error code on failure
- */
-static int nrc_wlan_handle_twt_service(struct nrc_hal_event_data *event)
-{
-	struct nrc *nw;
-
-	nw = nrc_wlan_get_nw();
-	if (!nw) {
-		ERR("No nw available");
-		return -EINVAL;
-	}
-
-	DBG_STATE("TARGET_NOTI_TWT_SERVICE");
-	nw->params->twt_service = true;
-	sysfs_notify(&THIS_MODULE->mkobj.kobj, NULL, "twt_service");
-
-	/*
-	 * TWT service period = device is AWAKE and exchanging frames.
-	 * Wake the PS state machine so any pending TX can proceed.
-	 * Do NOT arm the sleep timer here — sleeping during the service
-	 * period would conflict with the firmware's TWT schedule and cause
-	 * repeated DEEPSLEEP_TIM timeouts.
-	 *
-	 * Sleep (if twt_force_sleep is set) is triggered from the QUIET
-	 * handler below, once the service period ends.
-	 */
-	nrc_ps_dyn_stop(nw, NRC_PS_REASON_TARGET_TWT_SERVICE);
-
-	return 0;
-}
-
-/**
- * nrc_wlan_handle_twt_quiet - Handle TWT quiet event
- * @event: HAL event data containing TWT quiet information
- *
- * Returns: 0 on success, negative error code on failure
- */
-static int nrc_wlan_handle_twt_quiet(struct nrc_hal_event_data *event)
-{
-	struct nrc *nw = nrc_wlan_get_nw();
-	if (!nw) {
-		ERR("No nw available");
-		return -EINVAL;
-	}
-
-	DBG_STATE("TARGET_NOTI_TWT_QUIET");
-	nw->params->twt_service = false;
-	sysfs_notify(&THIS_MODULE->mkobj.kobj, NULL, "twt_service");
-
-	/*
-	 * TWT quiet period = device should sleep until next service period.
-	 * Arm the PS timer so the driver enters sleep aligned with the
-	 * FW TWT schedule (only when twt_force_sleep is enabled).
-	 */
-	if (nw->twt_sched && nw->params->twt_force_sleep)
-		nrc_ps_dyn_start(nw, 0, NRC_PS_REASON_TARGET_TWT_QUIET);
-
-	return 0;
 }
 
 /**
@@ -907,13 +930,13 @@ static int nrc_wlan_handle_wdt_expired(struct nrc_hal_event_data *event)
 }
 
 /**
+ * nrc_wlan_handle_fw_ready_from_wdt - Handle FW ready after a WDT recovery
  * @event: HAL event data containing FW ready information
  *
  * Returns: 0 on success, negative error code on failure
  */
 static int nrc_wlan_handle_fw_ready_from_wdt(struct nrc_hal_event_data *event)
 {
-	struct nrc_hif_device *hdev;
 	struct nrc *nw;
 	int ret;
 
@@ -922,7 +945,6 @@ static int nrc_wlan_handle_fw_ready_from_wdt(struct nrc_hal_event_data *event)
 		ERR("No nw available");
 		return -EINVAL;
 	}
-	hdev = nw->hdev;
 
 	DBG_MAC("WLAN: Processing FW ready from WDT event");
 
@@ -940,7 +962,7 @@ static int nrc_wlan_handle_fw_ready_from_wdt(struct nrc_hal_event_data *event)
 	 * block any WLAN operation until nrc_restore_reg_domain() re-sends
 	 * the BD to the freshly booted FW.
 	 *
-	 * nrc_restore_reg_domain() → nrc_hal_ops_wim_request() is synchronous
+	 * nrc_restore_reg_domain() → nrc_hal_ops_wim_send_sync() is synchronous
 	 * (blocks until FW ACKs the WIM).  By the time ieee80211_restart_hw()
 	 * schedules its reconfig work, g_bd_valid is already true and FW has
 	 * a valid BD, preventing the "api: invalid bd" FW ASSERT.
@@ -953,10 +975,12 @@ static int nrc_wlan_handle_fw_ready_from_wdt(struct nrc_hal_event_data *event)
 	 * This handles WDT at cold boot before 'iw reg set' is called.
 	 */
 	if (nw->alpha2[0] == '9' && nw->alpha2[1] == '9') {
-		WARN_MAC(
-			"wdt_recovery: no valid CC set (alpha2=99); defaulting to US");
-		nw->alpha2[0] = 'U';
-		nw->alpha2[1] = 'S';
+		const char *cc = nrc_reg_param_country(nw);
+
+		WARN_MAC("wdt_recovery: no valid CC set (alpha2=99); defaulting to %s",
+			 cc ? cc : "US");
+		nw->alpha2[0] = cc ? cc[0] : 'U';
+		nw->alpha2[1] = cc ? cc[1] : 'S';
 	}
 	nrc_restore_reg_domain(nw);
 
@@ -972,7 +996,6 @@ static int nrc_wlan_handle_fw_ready_from_wdt(struct nrc_hal_event_data *event)
 	return 0;
 }
 
-#ifdef CONFIG_SUPPORT_RECOVERY
 /**
  * nrc_wlan_handle_recovery_trigger - Handle software recovery trigger from HAL
  * @event: HAL event data containing recovery reason string
@@ -984,6 +1007,8 @@ static int nrc_wlan_handle_fw_ready_from_wdt(struct nrc_hal_event_data *event)
  * Module parameter 'recovery' controls behavior:
  *   0 (monitor): Netlink notification only — user-space decides
  *   1 (auto):    Netlink notification — user-space daemon auto-restarts
+ *
+ * Return: 0, or -EINVAL on invalid event data.
  */
 static int nrc_wlan_handle_recovery_trigger(struct nrc_hal_event_data *event)
 {
@@ -996,13 +1021,10 @@ static int nrc_wlan_handle_recovery_trigger(struct nrc_hal_event_data *event)
 		return -EINVAL;
 	}
 
-	ERR("recovery: triggered (reason=%s, mode=%s)",
-	    reason ? reason : "unknown",
-	    (nw->params && nw->params->recovery) ? "auto" : "monitor");
+	ERR("recovery: triggered (reason=%s)", reason ? reason : "unknown");
 
-	/* Notify user-space via netlink — actual restart happens there */
-	nrc_netlink_trigger_recovery(nw);
+	/* Tell the extension (a netlink notice to user space) */
+	nrc_wlan_notify_ext_recovery(nw);
 
 	return 0;
 }
-#endif

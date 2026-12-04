@@ -16,84 +16,41 @@
 #include "nrc-spi-params.h"
 
 /* SPI Configuration Parameters */
-int spi_bus_num;
-module_param(spi_bus_num, int, 0600);
+int nrc_spi_bus_num;
+module_param_named(spi_bus_num, nrc_spi_bus_num, int, 0600);
 MODULE_PARM_DESC(spi_bus_num, "SPI controller bus number");
 
-int spi_cs_num;
-module_param(spi_cs_num, int, 0600);
+int nrc_spi_cs_num;
+module_param_named(spi_cs_num, nrc_spi_cs_num, int, 0600);
 MODULE_PARM_DESC(spi_cs_num, "SPI chip select number");
 
-int spi_gpio_irq = -1;
-module_param(spi_gpio_irq, int, 0600);
+int nrc_spi_gpio_irq = -1;
+module_param_named(spi_gpio_irq, nrc_spi_gpio_irq, int, 0600);
 MODULE_PARM_DESC(spi_gpio_irq, "SPI gpio irq");
 
-int spi_reset_gpio = -1;
-module_param(spi_reset_gpio, int, 0600);
+int nrc_spi_reset_gpio = -1;
+module_param_named(spi_reset_gpio, nrc_spi_reset_gpio, int, 0600);
 MODULE_PARM_DESC(
 	spi_reset_gpio,
 	"HW reset GPIO number, used only when DT reset-gpios is absent (-1=disabled/soft-reset)");
 
-int spi_polling_interval = 0;
-module_param(spi_polling_interval, int, 0600);
+int nrc_spi_polling_interval;
+module_param_named(spi_polling_interval, nrc_spi_polling_interval, int, 0600);
 MODULE_PARM_DESC(spi_polling_interval, "SPI polling interval (msec)");
 
-int spi_gdma_irq = 6;
-module_param(spi_gdma_irq, int, 0600);
-MODULE_PARM_DESC(spi_gdma_irq, "SPI gdma irq");
-
-bool enable_hspi_init = false;
-module_param(enable_hspi_init, bool, S_IRUSR | S_IWUSR);
-MODULE_PARM_DESC(enable_hspi_init, "Enable HSPI Initialization");
-
-/**
- * default port name
- */
-#if defined(CONFIG_ARM)
-#if defined(CONFIG_NRC_HIF_UART)
-char *hifport = "/dev/ttyAMA0";
-#else
-char *hifport = "/dev/ttyUSB0";
-#endif
-#else
-char *hifport = "/dev/ttyUSB0";
-#endif
-module_param(hifport, charp, 0600);
-MODULE_PARM_DESC(hifport, "HIF port device name");
-
-/**
- * default port speed
- */
-#if defined(CONFIG_NRC_HIF_CSPI)
-int hifspeed = (20 * 1000 * 1000);
-#elif defined(CONFIG_NRC_HIF_SSP)
-int hifspeed = (1300 * 1000);
-#elif defined(CONFIG_NRC_HIF_UART)
-int hifspeed = 115200;
-#else
-int hifspeed = 115200;
-#endif
-module_param(hifspeed, int, 0600);
+/* C-SPI clock in Hz (spi_board_info.max_speed_hz) */
+int nrc_hifspeed = (20 * 1000 * 1000);
+module_param_named(hifspeed, nrc_hifspeed, int, 0600);
 MODULE_PARM_DESC(hifspeed, "HIF port speed");
 
-/**
+/*
  * gpio for power save (default Host_output(GP20) --> Target_input(GP11))
  */
-int power_save_gpio[3] = {
+int nrc_power_save_gpio[3] = {
 	20, 11,
 	1}; /* HOST_GPIO_FOR_TARGET_WAKEUP, TARGET_GPIO_FOR_WAKEUP, TARGET_WAKEUP_ACTIVE_HIGH */
-module_param_array(power_save_gpio, int, NULL, 0600);
+module_param_array_named(power_save_gpio, nrc_power_save_gpio, int, NULL, 0600);
 MODULE_PARM_DESC(power_save_gpio, "gpio for power save");
-
-/* Debug level: 0=ERR, 1=WARN, 2=INFO, 3=DBG */
-int nrc_debug_level = DEFAULT_NRC_DBG_LEVEL;
-module_param_named(debug_level, nrc_debug_level, int, 0600);
-MODULE_PARM_DESC(debug_level, "Debug level (0=ERR, 1=WARN, 2=INFO, 3=DBG)");
-
-/* Debug mask: bitmask for categories */
-unsigned long nrc_debug_mask = DEFAULT_NRC_DBG_MASK;
-module_param_named(debug_mask, nrc_debug_mask, ulong, 0600);
-MODULE_PARM_DESC(debug_mask, "Debug category mask (BASIC=0x1, HIF=0x2, WIM=0x4, TX=0x8, RX=0x10, MAC=0x20, CAPI=0x40, PS=0x80, STATS=0x100, STATE=0x200, BD=0x400, FW=0x800, AMPDU=0x1000, CREDIT=0x2000, SLOT=0x4000, BUS=0x8000, ALL=0xFFFFFFFF)");
 
 /* SPI-specific parameters only - power management and board data are handled by HAL layer */
 

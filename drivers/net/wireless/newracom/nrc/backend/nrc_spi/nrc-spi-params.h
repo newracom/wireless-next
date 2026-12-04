@@ -12,15 +12,13 @@
 #include <linux/types.h>
 
 /* SPI Configuration Parameters */
-extern int spi_bus_num;
-extern int spi_cs_num;
-extern int spi_gpio_irq;
-extern int spi_reset_gpio;
-extern int spi_polling_interval;
-extern int spi_gdma_irq;
-extern bool enable_hspi_init;
-extern int hifspeed;
-extern int power_save_gpio[3];
+extern int nrc_spi_bus_num;
+extern int nrc_spi_cs_num;
+extern int nrc_spi_gpio_irq;
+extern int nrc_spi_reset_gpio;
+extern int nrc_spi_polling_interval;
+extern int nrc_hifspeed;
+extern int nrc_power_save_gpio[3];
 
 /* SPI Parameter initialization function */
 void nrc_spi_params_init(void);

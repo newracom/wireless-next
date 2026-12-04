@@ -12,12 +12,7 @@
 #include "nrc-hal-core-callback.h"
 
 /* WLAN Event Processing Functions */
-int nrc_wlan_handle_spi_irq(struct nrc_hal_event_data *event);
-int nrc_wlan_handle_rx_ready(struct nrc_hal_event_data *event);
-int nrc_wlan_handle_tx_complete(struct nrc_hal_event_data *event);
 int nrc_wlan_handle_fw_ready(struct nrc_hal_event_data *event);
-int nrc_wlan_handle_error(struct nrc_hal_event_data *event);
-int nrc_wlan_handle_reg_notifier(struct nrc_hal_event_data *event);
 
 /* WLAN Callback System */
 int nrc_wlan_callback_init(void);

@@ -3,12 +3,15 @@
  * Copyright (c) 2016-2019 Newracom, Inc.
  */
 
+#include <linux/math64.h>
+
 /* Linux networking headers */
 #include <net/genetlink.h>
 
 /* Common directory headers - Core */
 #include "nrc.h"
 #include "nrc-hif.h"
+#include "nrc-wlan-params.h"
 
 /* Common directory headers - Debug & Trace */
 #include "nrc-debug-common.h"
@@ -27,6 +30,8 @@
 #include "nrc-wlan-hal-init.h"
 #include "nrc-hal-core-interface.h"
 #include "nrc-apf.h"
+#include "nrc-wim-wlan.h"
+#include "nrc-wlan-ext-api.h"
 
 #define NRC_NETLINK_FAMILY_NAME ("NRC-NL-FAM")
 #define MAX_CAPIREQ_SIZE (32)
@@ -36,12 +41,22 @@
 
 /*
  * Operations that exist only for debugging and certification testing are
- * compiled under DEBUG, together with the helpers they use, so that a
- * production build does not offer them on the netlink family at all. Both the
- * handler and its entry in nl_umac_nl_ops[] are guarded.
+ * compiled under CONFIG_NRC7394_DEBUG, together with the helpers they use,
+ * so that a production build does not offer them on the netlink family at
+ * all. Both the handler and its entry in nl_umac_nl_ops[] are guarded.
  */
 
 static struct nrc *nrc_nw;
+
+/* longest wait for a sleeping/waking device to run a netlink command */
+#define NRC_NL_CMD_WAKE_MS 3000
+
+/*
+ * The family has parallel_ops, so the global genl_mutex is not held while a
+ * command waits for the FW; this lock still runs the commands one at a time
+ * (from pre_doit to post_doit), as they share the driver state.
+ */
+static DEFINE_MUTEX(nrc_nl_mutex);
 
 static int nrc_nl_pre_doit(const struct genl_split_ops *ops,
 			   struct sk_buff *skb, struct genl_info *info)
@@ -49,16 +64,20 @@ static int nrc_nl_pre_doit(const struct genl_split_ops *ops,
 	struct nrc *nw = nrc_nw;
 	int ret = 0;
 
+	/* released in post_doit; pre_doit must not fail after this */
+	mutex_lock(&nrc_nl_mutex);
+
 	if (ops->internal_flags & NRC_FLAG_NO_NEED_PS) {
 		return ret;
 	}
 
 	/*
-	 * Stop dynamic PS timer and wake the device before the netlink WIM
-	 * command is dispatched.  post_doit will resume the idle timer once
-	 * the command completes.
+	 * Wake the device and keep it awake for the netlink WIM command;
+	 * post_doit allows sleep again. A failed wake does not reject the
+	 * command here: a WIM to a device that does not run fails in the op.
 	 */
-	nrc_ps_dyn_stop(nw, NRC_PS_REASON_USER_NETLINK_CMD);
+	nrc_ps_wake_for_cmd(nw, NRC_NL_CMD_WAKE_MS,
+			    NRC_PS_REASON_USER_NETLINK_CMD);
 
 	return ret;
 }
@@ -68,47 +87,45 @@ static void nrc_nl_post_doit(const struct genl_split_ops *ops,
 {
 	struct nrc *nw = nrc_nw;
 
-	if (ops->internal_flags & NRC_FLAG_NO_NEED_PS) {
-		return;
-	}
+	if (ops->internal_flags & NRC_FLAG_NO_NEED_PS)
+		goto unlock;
 
-	if (nw->params->skip_idle_mode) {
-		goto done;
-	}
+	/*
+	 * WIM command complete: sleep allowed again, resume the PS idle timer.
+	 * First, so the idle-mode sleep request below is not refused.
+	 */
+	nrc_ps_cmd_done(nw, NRC_PS_REASON_USER_NETLINK_CMD);
 
-	if (nw->params->idle_mode &&
+	if (!nw->params->skip_idle_mode && nw->params->idle_mode &&
 	    (atomic_read(&nw->scan_mode) == NRC_SCAN_MODE_IDLE ||
 	     atomic_read(&nw->scan_mode) == NRC_SCAN_MODE_SCHED_SCANNING)) {
 		nrc_ps_set_idle_mode(nw, "netlink post");
 	}
-
-done:
-	/* WIM command complete: resume normal PS idle timer */
-	nrc_ps_dyn_start(nw, 0, NRC_PS_REASON_USER_NETLINK_CMD);
+unlock:
+	mutex_unlock(&nrc_nl_mutex);
 }
 
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static bool nrc_set_stbc_rx(struct nrc *nw, u8 stream)
 {
-	struct ieee80211_supported_band *sband = NULL;
-
-	sband = &nw->bands[NL80211_BAND_2GHZ];
+	struct ieee80211_supported_band *sband_2g = &nw->bands[NL80211_BAND_2GHZ];
+	struct ieee80211_supported_band *sband_5g = &nw->bands[NL80211_BAND_5GHZ];
 
 	if (stream > 4)
 		return false;
 
 	if (stream == 0) {
-		sband->ht_cap.cap &= ~(IEEE80211_HT_CAP_RX_STBC);
+		sband_2g->ht_cap.cap &= ~(IEEE80211_HT_CAP_RX_STBC);
+		sband_5g->ht_cap.cap &= ~(IEEE80211_HT_CAP_RX_STBC);
 		return true;
 	}
 
-	sband->ht_cap.cap |= (stream << IEEE80211_HT_CAP_RX_STBC_SHIFT);
+	sband_2g->ht_cap.cap |= (stream << IEEE80211_HT_CAP_RX_STBC_SHIFT);
+	sband_5g->ht_cap.cap |= (stream << IEEE80211_HT_CAP_RX_STBC_SHIFT);
 
 	return true;
 }
-#endif /* DEBUG */
-
-#define MAX_APF_LEN 2048
+#endif /* CONFIG_NRC7394_DEBUG */
 
 struct apf_filter {
 	int len;
@@ -116,11 +133,16 @@ struct apf_filter {
 	uint8_t data[MAX_APF_LEN];
 };
 
+/* Longest shell command (without its NUL) whose TLV still fits the
+ * WIM_MAX_SIZE skb the shell handlers allocate; the policy refuses a longer
+ * one before a handler copies it in with strlen(cmd) + 1. */
+#define NL_SHELL_CMD_MAX_LEN (WIM_MAX_SIZE - sizeof(struct wim_tlv) - 1)
+
 static const struct nla_policy nl_umac_policy[NL_WFA_CAPI_ATTR_LAST] = {
 	[NL_WFA_CAPI_INTF_ID] = {.type = NLA_NUL_STRING},
 	[NL_WFA_CAPI_PARAM_NAME] = {.type = NLA_NUL_STRING},
 	[NL_WFA_CAPI_PARAM_STR_VAL] = {.type = NLA_NUL_STRING},
-	[NL_WFA_CAPI_PARAM_DESTADDR] = {.type = NLA_UNSPEC, .len = ETH_ALEN},
+	[NL_WFA_CAPI_PARAM_DESTADDR] = {.type = NLA_BINARY, .len = ETH_ALEN},
 	[NL_WFA_CAPI_PARAM_MCS] = {.type = NLA_U8},
 	[NL_WFA_CAPI_PARAM_TID] = {.type = NLA_U8},
 	[NL_WFA_CAPI_PARAM_SMPS] = {.type = NLA_U8},
@@ -132,7 +154,8 @@ static const struct nla_policy nl_umac_policy[NL_WFA_CAPI_ATTR_LAST] = {
 	[NL_WFA_CAPI_PARAM_VIF_ID] = {.type = NLA_S32},
 	[NL_WFA_CAPI_PARAM_BSS_MAX_IDLE_OFFSET] = {.type = NLA_S32},
 	[NL_WFA_CAPI_PARAM_BSS_MAX_IDLE] = {.type = NLA_S32},
-	[NL_SHELL_RUN_CMD] = {.type = NLA_NUL_STRING},
+	[NL_SHELL_RUN_CMD] = {.type = NLA_NUL_STRING,
+			      .len = NL_SHELL_CMD_MAX_LEN},
 	[NL_CMD_LOG_MSG] = {.type = NLA_NUL_STRING},
 	[NL_CMD_LOG_TYPE] = {.type = NLA_U8},
 	[NL_MGMT_FRAME_INJECTION_STYPE] = {.type = NLA_U8},
@@ -141,31 +164,42 @@ static const struct nla_policy nl_umac_policy[NL_WFA_CAPI_ATTR_LAST] = {
 	[NL_MIC_SCAN_CHANNEL_START] = {.type = NLA_S32},
 	[NL_MIC_SCAN_CHANNEL_END] = {.type = NLA_S32},
 	[NL_CMD_RECOVERY_MSG] = {.type = NLA_NUL_STRING},
-	[NL_FRAME_INJECTION_BUFFER] = {.type = NLA_BINARY},
+	[NL_FRAME_INJECTION_BUFFER] = {.type = NLA_NUL_STRING},
 	[NL_SET_IE_EID] = {.type = NLA_U16},
 	[NL_SET_IE_LENGTH] = {.type = NLA_U8},
 	[NL_SET_IE_DATA] = {.type = NLA_BINARY},
 	[NL_SET_SAE_EID] = {.type = NLA_U16},
 	[NL_SET_SAE_LENGTH] = {.type = NLA_U16},
 	[NL_SET_SAE_DATA] = {.type = NLA_BINARY},
-	[NL_SHELL_RUN_CMD_RAW] = {.type = NLA_NUL_STRING},
+	[NL_SHELL_RUN_CMD_RAW] = {.type = NLA_NUL_STRING,
+				  .len = NL_SHELL_CMD_MAX_LEN},
 	[NL_AUTO_BA_ON] = {.type = NLA_U8},
 	[NL_CLI_APP_DRIVER_CMD] = {.type = NLA_NUL_STRING},
-	[NL_APF_PARAM_ENABLE] = {.type = NLA_S32},
-	[NL_APF_PARAM_FILTER] = {
-		.type = NLA_BINARY,
-		.len = sizeof(struct apf_filter),
-	},
+	[NL_APF_PARAM_ENABLE] = {.type = NLA_BINARY, .len = sizeof(int)},
+	[NL_APF_PARAM_FILTER] = {.type = NLA_BINARY,
+				 .len = sizeof(struct apf_filter)},
+	[NL_DCS_CHANNEL] = {.type = NLA_U16},
+	[NL_DCS_VIF] = {.type = NLA_U16},
+	[NL_CSA_FREQ] = {.type = NLA_U16},
+	[NL_CSA_COUNT] = {.type = NLA_U16},
+	[NL_RELAY_MAC] = {.type = NLA_BINARY, .len = ETH_ALEN},
 };
 
+/* Joining the response and log groups needs CAP_NET_ADMIN */
 static const struct genl_multicast_group nl_umac_mcast_grps[] = {
 	[NL_MCGRP_WFA_CAPI_RESPONSE] =
 		{
 			.name = "response",
+			.flags = GENL_MCAST_CAP_NET_ADMIN,
 		},
 	[NL_MCGRP_NRC_LOG] =
 		{
 			.name = "nrc-log",
+			.flags = GENL_MCAST_CAP_NET_ADMIN,
+		},
+	[NL_MCGRP_NRC_CHMGR] =
+		{
+			.name = "nrc-chmgr",
 		},
 };
 
@@ -175,7 +209,7 @@ static struct genl_family nrc_nl_fam = {
 	.version = 1,
 	.maxattr = MAX_NL_WFA_CAPI_ATTR,
 	.policy = nl_umac_policy,
-	.parallel_ops = false,
+	.parallel_ops = true,
 	.netnsok = false,
 	.pre_doit = nrc_nl_pre_doit,
 	.post_doit = nrc_nl_post_doit,
@@ -184,20 +218,25 @@ static struct genl_family nrc_nl_fam = {
 	.resv_start_op = NL_APF_GET_PACKET_FILTER + 1,
 };
 
-int nrc_netlink_rx(struct nrc *nw, struct sk_buff *skb, u8 subtype)
+void nrc_netlink_rx(struct nrc *nw, struct sk_buff *skb, u8 subtype)
 {
 	struct sk_buff *mcast_skb;
 	void *data;
 
 	mcast_skb = genlmsg_new(GENLMSG_DEFAULT_SIZE, GFP_KERNEL);
 
-	if (!mcast_skb)
-		return -1;
+	if (!mcast_skb) {
+		/* The input skb is this function's to free (as on the success
+		 * path below), so release it on the early returns too. */
+		NRC_SKB_TRACK_FREE(nw->hdev, skb, HIF_TYPE_WIM, true, false);
+		return;
+	}
 
 	data = genlmsg_put(mcast_skb, 0, 0, &nrc_nl_fam, 0, NL_CMD_LOG_EVENT);
 	if (!data) {
 		nlmsg_free(mcast_skb);
-		return -ENOMEM;
+		NRC_SKB_TRACK_FREE(nw->hdev, skb, HIF_TYPE_WIM, true, false);
+		return;
 	}
 
 	skb_put(skb, 1);
@@ -212,11 +251,66 @@ int nrc_netlink_rx(struct nrc *nw, struct sk_buff *skb, u8 subtype)
 
 	/* Track RX SKB free (LOG type from backend) */
 	NRC_SKB_TRACK_FREE(nw->hdev, skb, HIF_TYPE_WIM, true, false);
-
-	return 0;
 }
 
-int nrc_netlink_trigger_recovery(struct nrc *nw)
+static void _nrc_netlink_chmgr_send(struct sk_buff *mcast_skb, void *data)
+{
+	int ret;
+
+	genlmsg_end(mcast_skb, data);
+	ret = genlmsg_multicast(&nrc_nl_fam, mcast_skb, 0, NL_MCGRP_NRC_CHMGR,
+				GFP_KERNEL);
+	/* -ESRCH: no chmgrd subscribed; the FW re-arms after its timeout */
+	if (ret)
+		DBG_HIF("chmgr event not delivered (%d)", ret);
+}
+
+static void *_nrc_netlink_chmgr_new(u8 cmd, struct sk_buff **mcast_skb)
+{
+	void *data;
+
+	*mcast_skb = genlmsg_new(GENLMSG_DEFAULT_SIZE, GFP_KERNEL);
+	if (!*mcast_skb)
+		return NULL;
+
+	data = genlmsg_put(*mcast_skb, 0, 0, &nrc_nl_fam, 0, cmd);
+	if (!data)
+		nlmsg_free(*mcast_skb);
+	return data;
+}
+
+/* DCS switch request from the FW: target proxy channel and vif */
+void nrc_netlink_dcs_switch_req(struct nrc *nw, u16 channel, u16 vif)
+{
+	struct sk_buff *mcast_skb;
+	void *data = _nrc_netlink_chmgr_new(NL_CMD_DCS_SWITCH, &mcast_skb);
+
+	if (!data)
+		return;
+	if (nla_put_u16(mcast_skb, NL_DCS_CHANNEL, channel) ||
+	    nla_put_u16(mcast_skb, NL_DCS_VIF, vif)) {
+		nlmsg_free(mcast_skb);
+		return;
+	}
+	_nrc_netlink_chmgr_send(mcast_skb, data);
+}
+
+/* A relay joined below this AP: the FW stopped its channel manager */
+void nrc_netlink_chmgr_relay(struct nrc *nw, const u8 *mac)
+{
+	struct sk_buff *mcast_skb;
+	void *data = _nrc_netlink_chmgr_new(NL_CMD_CHMGR_RELAY, &mcast_skb);
+
+	if (!data)
+		return;
+	if (nla_put(mcast_skb, NL_RELAY_MAC, ETH_ALEN, mac)) {
+		nlmsg_free(mcast_skb);
+		return;
+	}
+	_nrc_netlink_chmgr_send(mcast_skb, data);
+}
+
+void nrc_netlink_trigger_recovery(struct nrc *nw)
 {
 	struct sk_buff *mcast_skb;
 	void *data;
@@ -224,20 +318,18 @@ int nrc_netlink_trigger_recovery(struct nrc *nw)
 	mcast_skb = genlmsg_new(GENLMSG_DEFAULT_SIZE, GFP_KERNEL);
 
 	if (!mcast_skb)
-		return -1;
+		return;
 
 	data = genlmsg_put(mcast_skb, 0, 0, &nrc_nl_fam, 0, NL_CMD_RECOVERY);
 	if (!data) {
 		nlmsg_free(mcast_skb);
-		return -ENOMEM;
+		return;
 	}
 	nla_put_string(mcast_skb, NL_CMD_RECOVERY_MSG, "recovery");
 	genlmsg_end(mcast_skb, data);
 
 	genlmsg_multicast(&nrc_nl_fam, mcast_skb, 0, NL_MCGRP_NRC_LOG,
 			  GFP_KERNEL);
-
-	return 0;
 }
 
 static int capi_sta_reply(int id, struct genl_info *info, const char *response)
@@ -260,21 +352,21 @@ static int capi_sta_reply(int id, struct genl_info *info, const char *response)
 	return genlmsg_reply(msg, info);
 }
 
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int capi_sta_reply_ok(int id, struct genl_info *info)
 {
 	return capi_sta_reply(id, info, NL_WFA_CAPI_RESP_OK);
 }
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int capi_sta_reply_fail(int id, struct genl_info *info)
 {
 	return capi_sta_reply(id, info, NL_WFA_CAPI_RESP_ERR);
 }
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int halow_reply(int id, struct genl_info *info, const char *response)
 {
 	struct sk_buff *msg;
@@ -295,7 +387,7 @@ static int halow_reply(int id, struct genl_info *info, const char *response)
 
 	return genlmsg_reply(msg, info);
 }
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
 /* capi_sta_get_info - return vendor specific information
  *
@@ -303,7 +395,7 @@ static int halow_reply(int id, struct genl_info *info, const char *response)
  *
  * Return: vendor specfic information (can be multiple)
  */
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int capi_sta_get_info(struct sk_buff *skb, struct genl_info *info)
 {
 	struct sk_buff *msg;
@@ -332,9 +424,9 @@ static int capi_sta_get_info(struct sk_buff *skb, struct genl_info *info)
 
 	return rc;
 }
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 {
 	uint8_t param_name[MAX_HALOW_SIZE] = {
@@ -353,13 +445,13 @@ static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 
 	/*
 	 * Bound the copy by the destination buffer size, not the
-	 * caller-supplied source length, and reject a truncated value.
+	 * caller-supplied source length, to avoid a stack overflow.
 	 */
-	if (nla_strscpy(param_name, info->attrs[NL_HALOW_PARAM_NAME],
-			sizeof(param_name)) < 0 ||
-	    nla_strscpy(str_value, info->attrs[NL_HALOW_PARAM_STR_VAL],
-			sizeof(str_value)) < 0)
-		return -EINVAL;
+	nla_strscpy(param_name, info->attrs[NL_HALOW_PARAM_NAME],
+		    sizeof(param_name));
+
+	nla_strscpy(str_value, info->attrs[NL_HALOW_PARAM_STR_VAL],
+		    sizeof(str_value));
 
 	DBG_CAPI("%s(name:\"%s\",val:\"%s\")", __func__, param_name, str_value);
 
@@ -387,7 +479,7 @@ static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 			skb, WIM_TLV_AMSDU_SUPPORT,
 			sizeof(nrc_nw->hdev->ampdu_supported),
 			&nrc_nw->hdev->ampdu_supported);
-		nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 	} else if (!strcasecmp(param_name, "AMSDU")) {
 		/* Enable or disable the AMSDU Aggregation feature
 		 * param = ["Enable"|"Disable"]
@@ -407,7 +499,7 @@ static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_AMSDU_SUPPORT,
 					    sizeof(nrc_nw->amsdu_supported),
 					    &nrc_nw->amsdu_supported);
-		nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 	} else if (!strcasecmp(param_name, "Enable_SGI")) {
 		/* param = ["1M"|"2M"|"4M"|"8M"|"16M"|"All"] */
 		u32 sgi = BIT(WIM_BW_1M) | BIT(WIM_BW_2M) | BIT(WIM_BW_4M);
@@ -420,7 +512,7 @@ static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 			goto halow_not_supported;
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_SGI, sizeof(sgi),
 					    &sgi);
-		nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 	} else if (!strcasecmp(param_name, "1mhz_ctrl_resp")) {
 		u32 val = 0;
 
@@ -436,7 +528,7 @@ static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 			goto halow_not_supported;
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_1MHZ_CTRL_RSP,
 					    sizeof(val), &val);
-		nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 
 	} else if (!strcasecmp(param_name, "Color_Indication")) {
 		long lcolor = 0;
@@ -450,7 +542,7 @@ static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 			goto halow_not_supported;
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_COLOR_IND,
 					    sizeof(color), &color);
-		nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 
 	} else if (!strcasecmp(param_name, "Tim_Mode")) {
 		u32 val = 0;
@@ -469,7 +561,7 @@ static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 			goto halow_not_supported;
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_S1G_TIM_MODE,
 					    sizeof(val), &val);
-		nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 
 	} else if (!strcasecmp(param_name, "Disable_SGI")) {
 		u32 sgi = 0;
@@ -482,7 +574,7 @@ static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 			goto halow_not_supported;
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_SGI, sizeof(sgi),
 					    &sgi);
-		nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 	} else if (!strcasecmp(param_name, "Block_Frame")) {
 		if (!strcasecmp(str_value, "Enable"))
 			nrc_nw->block_frame = true;
@@ -492,51 +584,8 @@ static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 			goto halow_not_supported;
 	} else if (!strcasecmp(param_name, "Keep_Alive")) {
 		if (!strcasecmp(str_value, "data")) {
-			int band;
-			struct sk_buff *b;
-			struct ieee80211_vif *vif = nrc_nw->vif[0];
-			struct ieee80211_chanctx_conf *chanctx_conf;
-			struct ieee80211_tx_control control;
-
-			if (!vif)
+			if (nrc_wlan_send_null_data(nrc_nw))
 				goto halow_not_supported;
-
-			rcu_read_lock();
-			control.sta =
-				ieee80211_find_sta(vif, vif->bss_conf.bssid);
-			b = ieee80211_nullfunc_get(
-				nrc_nw->hw, vif, vif->bss_conf.link_id, false);
-			if (!b) {
-				rcu_read_unlock();
-				goto halow_not_supported;
-			}
-			/* Track FRAME SKB allocation (TX path) */
-			NRC_SKB_TRACK_ALLOC(nrc_nw->hdev, b, HIF_TYPE_FRAME,
-					    false, false);
-			skb_set_queue_mapping(b, IEEE80211_AC_VO);
-			chanctx_conf =
-				rcu_dereference(vif->bss_conf.chanctx_conf);
-			if (!chanctx_conf) {
-				rcu_read_unlock();
-				NRC_SKB_TRACK_FREE(nrc_nw->hdev, b,
-						   HIF_TYPE_FRAME, false,
-						   false);
-				goto halow_not_supported;
-			}
-			band = chanctx_conf->def.chan->band;
-
-			if (!ieee80211_tx_prepare_skb(nrc_nw->hw, vif, b, band,
-						      NULL)) {
-				rcu_read_unlock();
-				NRC_SKB_TRACK_FREE(nrc_nw->hdev, b,
-						   HIF_TYPE_FRAME, false,
-						   false);
-				goto halow_not_supported;
-			}
-			nrc_hal_ops_xmit_wlan_frame(
-				hw_vifindex(vif),
-				(!!control.sta ? control.sta->aid : 0), b);
-			rcu_read_unlock();
 		} else
 			goto halow_not_supported;
 
@@ -565,7 +614,7 @@ static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 					    sizeof(sta), &sta);
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_S1G_PV1,
 					    sizeof(pv1_enable), &pv1_enable);
-		nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 	} else if (!strcasecmp(param_name, "Operating_Channel")) {
 		goto halow_not_supported;
 	} else if (!strcasecmp(param_name, "Primary_Channel")) {
@@ -584,7 +633,7 @@ static int halow_set_dut(struct sk_buff *skb, struct genl_info *info)
 halow_not_supported:
 	return halow_reply(NL_HALOW_SET_DUT, info, NL_HALOW_RESP_NOT_SUPP);
 }
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
 /* capi_sta_set_11n - set 11n STA settings
  *
@@ -599,7 +648,7 @@ halow_not_supported:
  * Return: "COMPLETE" or "ERROR"
  *
  */
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int capi_sta_set_11n(struct sk_buff *skb, struct genl_info *info)
 {
 	uint8_t param_name[MAX_CAPIREQ_SIZE] = {
@@ -619,13 +668,13 @@ static int capi_sta_set_11n(struct sk_buff *skb, struct genl_info *info)
 
 	/*
 	 * Bound the copy by the destination buffer size, not the
-	 * caller-supplied source length, and reject a truncated value.
+	 * caller-supplied source length, to avoid a stack overflow.
 	 */
-	if (nla_strscpy(param_name, info->attrs[NL_WFA_CAPI_PARAM_NAME],
-			sizeof(param_name)) < 0 ||
-	    nla_strscpy(str_value, info->attrs[NL_WFA_CAPI_PARAM_STR_VAL],
-			sizeof(str_value)) < 0)
-		return -EINVAL;
+	nla_strscpy(param_name, info->attrs[NL_WFA_CAPI_PARAM_NAME],
+		    sizeof(param_name));
+
+	nla_strscpy(str_value, info->attrs[NL_WFA_CAPI_PARAM_STR_VAL],
+		    sizeof(str_value));
 
 	DBG_CAPI("%s(name:\"%s\",val:\"%s\")", __func__, param_name, str_value);
 
@@ -709,7 +758,7 @@ static int capi_sta_set_11n(struct sk_buff *skb, struct genl_info *info)
 			goto wfa_not_supported;
 		nrc_hal_ops_wim_skb_add_tlv(skb, WIM_TLV_MCS, sizeof(mcs),
 					    &mcs);
-		ret = nrc_hal_ops_wim_request(skb, 0, 0, false, NULL);
+		ret = nrc_hal_ops_wim_send(skb, GFP_KERNEL);
 
 		if (ret < 0) {
 			DBG_CAPI("%s: Failed to send WIM_CMD (MCS) ", __func__);
@@ -793,56 +842,13 @@ static int capi_sta_set_11n(struct sk_buff *skb, struct genl_info *info)
 wfa_not_supported:
 	return capi_sta_reply_fail(NL_WFA_CAPI_STA_SET_11N, info);
 }
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
-/**
- * Design: find the station vif, and sta corresponding to the
- * serving AP. If there are more than one active station interface,
- * we simply find the first one.
- */
+/* A CAPI block ack / MMIC request: the TID and the peer (NULL: the AP) */
 struct capi_data {
-	struct ieee80211_vif *vif;
-	struct ieee80211_sta *sta;
 	u8 tid;
 	u8 *addr;
-	bool done;
 };
-
-static void capi_send_addba(void *data, u8 *mac, struct ieee80211_vif *vif)
-{
-	struct capi_data *c = data;
-	struct ieee80211_sta *sta;
-	u64 now = 0, diff = 0;
-
-	now = ktime_to_us(ktime_get_real());
-
-	rcu_read_lock();
-	if (vif->type == NL80211_IFTYPE_STATION) {
-		if (!vif->cfg.assoc)
-			goto out;
-
-		if (c->addr && !ether_addr_equal(c->addr, vif->bss_conf.bssid))
-			goto out;
-
-		sta = ieee80211_find_sta(vif, vif->bss_conf.bssid);
-	} else {
-		if (!c->addr)
-			goto out;
-		sta = ieee80211_find_sta(vif, c->addr);
-	}
-
-	if (!sta)
-		goto out;
-
-	ieee80211_start_tx_ba_session(sta, c->tid, 0);
-	c->done = true;
-
-out:
-	rcu_read_unlock();
-	diff = ktime_to_us(ktime_get_real()) - now;
-	if ((!diff) || (diff > NRC_MAC80211_RCU_LOCK_THRESHOLD))
-		DBG_MAC("%s, diff=%lu", __func__, (unsigned long)diff);
-}
 
 /* capi_sta_send_addba - Send ADDBA Request to associated AP
  *
@@ -856,6 +862,7 @@ static int capi_sta_send_addba(struct sk_buff *skb, struct genl_info *info)
 {
 	struct capi_data param = {0};
 	struct nrc_hif_device *hdev;
+	bool done;
 
 	hdev = nrc_hal_core_get_hdev();
 	if (!hdev) {
@@ -875,55 +882,23 @@ static int capi_sta_send_addba(struct sk_buff *skb, struct genl_info *info)
 				      NL_WFA_CAPI_RESP_ERR);
 
 	param.tid = nla_get_u8(info->attrs[NL_WFA_CAPI_PARAM_TID]);
-	if (info->attrs[NL_WFA_CAPI_PARAM_DESTADDR])
+	if (info->attrs[NL_WFA_CAPI_PARAM_DESTADDR]) {
+		if (nla_len(info->attrs[NL_WFA_CAPI_PARAM_DESTADDR]) <
+		    ETH_ALEN) {
+			ERR("destination address attribute too short");
+			return -EINVAL;
+		}
 		param.addr = nla_data(info->attrs[NL_WFA_CAPI_PARAM_DESTADDR]);
+	}
 
 	DBG_CAPI("%s(%d,%pM)", __func__, param.tid, param.addr);
 
-	ieee80211_iterate_active_interfaces(nrc_nw->hw, 0, capi_send_addba,
-					    &param);
-	if (!param.done)
+	done = nrc_wlan_tx_ba_session(nrc_nw, param.addr, param.tid, true);
+	if (!done)
 		ERR("WFA_CAPI: failed to send ADDBA");
 
 	return capi_sta_reply(NL_WFA_CAPI_SEND_ADDBA, info,
-			      param.done ? NL_WFA_CAPI_RESP_OK :
-					   NL_WFA_CAPI_RESP_ERR);
-}
-
-static void capi_send_delba(void *data, u8 *mac, struct ieee80211_vif *vif)
-{
-	struct capi_data *c = data;
-	struct ieee80211_sta *sta;
-	u64 now = 0, diff = 0;
-
-	now = ktime_to_us(ktime_get_real());
-
-	rcu_read_lock();
-	if (vif->type == NL80211_IFTYPE_STATION) {
-		if (!vif->cfg.assoc)
-			goto out;
-
-		if (c->addr && !ether_addr_equal(c->addr, vif->bss_conf.bssid))
-			goto out;
-
-		sta = ieee80211_find_sta(vif, vif->bss_conf.bssid);
-	} else {
-		if (!c->addr)
-			goto out;
-		sta = ieee80211_find_sta(vif, c->addr);
-	}
-
-	if (!sta)
-		goto out;
-
-	ieee80211_stop_tx_ba_session(sta, c->tid);
-	c->done = true;
-
-out:
-	rcu_read_unlock();
-	diff = ktime_to_us(ktime_get_real()) - now;
-	if ((!diff) || (diff > NRC_MAC80211_RCU_LOCK_THRESHOLD))
-		DBG_MAC("%s, diff=%lu", __func__, (unsigned long)diff);
+			      done ? NL_WFA_CAPI_RESP_OK : NL_WFA_CAPI_RESP_ERR);
 }
 
 /* capi_sta_send_delba - Send DELBA Request to associated AP
@@ -932,6 +907,7 @@ static int capi_sta_send_delba(struct sk_buff *skb, struct genl_info *info)
 {
 	struct capi_data param = {0};
 	struct nrc_hif_device *hdev;
+	bool done;
 
 	hdev = nrc_hal_core_get_hdev();
 	if (!hdev) {
@@ -951,19 +927,23 @@ static int capi_sta_send_delba(struct sk_buff *skb, struct genl_info *info)
 				      NL_WFA_CAPI_RESP_ERR);
 
 	param.tid = nla_get_u8(info->attrs[NL_WFA_CAPI_PARAM_TID]);
-	if (info->attrs[NL_WFA_CAPI_PARAM_DESTADDR])
+	if (info->attrs[NL_WFA_CAPI_PARAM_DESTADDR]) {
+		if (nla_len(info->attrs[NL_WFA_CAPI_PARAM_DESTADDR]) <
+		    ETH_ALEN) {
+			ERR("destination address attribute too short");
+			return -EINVAL;
+		}
 		param.addr = nla_data(info->attrs[NL_WFA_CAPI_PARAM_DESTADDR]);
+	}
 
 	DBG_CAPI("%s(%d,%pM)", __func__, param.tid, param.addr);
 
-	ieee80211_iterate_active_interfaces(nrc_nw->hw, 0, capi_send_delba,
-					    &param);
-	if (!param.done)
+	done = nrc_wlan_tx_ba_session(nrc_nw, param.addr, param.tid, false);
+	if (!done)
 		ERR("WFA_CAPI: failed to send DELBA");
 
 	return capi_sta_reply(NL_WFA_CAPI_SEND_DELBA, info,
-			      param.done ? NL_WFA_CAPI_RESP_OK :
-					   NL_WFA_CAPI_RESP_ERR);
+			      done ? NL_WFA_CAPI_RESP_OK : NL_WFA_CAPI_RESP_ERR);
 }
 
 /**************************************************************************/ /**
@@ -975,7 +955,7 @@ static int capi_sta_send_delba(struct sk_buff *skb, struct genl_info *info)
  *				: info(struct genl_info*)
  * Returns		: int(capi_sta_reply)
  */
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int capi_bss_max_idle_offset(struct sk_buff *skb, struct genl_info *info)
 {
 	int32_t bss_max_idle_offset;
@@ -1005,9 +985,9 @@ static int capi_bss_max_idle_offset(struct sk_buff *skb, struct genl_info *info)
 	return capi_sta_reply(NL_WFA_CAPI_BSS_MAX_IDLE_OFFSET, info,
 			      NL_WFA_CAPI_RESP_NONE);
 }
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int s1g_unscaled_interval_max = 0x3fff;
 
 static int convert_usf(int interval)
@@ -1035,9 +1015,7 @@ static int convert_usf(int interval)
 
 	return interval_usf;
 }
-#endif /* DEBUG */
-
-extern bool no_convert_usf;
+#endif /* CONFIG_NRC7394_DEBUG */
 
 /*
  * FunctionName	: capi_bss_max_idle
@@ -1050,7 +1028,7 @@ extern bool no_convert_usf;
  *				: info(struct genl_info*)
  * Returns		: int(capi_sta_reply)
  */
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int capi_bss_max_idle(struct sk_buff *skb, struct genl_info *info)
 {
 	int32_t max_idle, vif_id, no_usf_auto_convert;
@@ -1079,10 +1057,10 @@ static int capi_bss_max_idle(struct sk_buff *skb, struct genl_info *info)
 	if (vif_id < 0 || vif_id >= NR_NRC_VIF)
 		return capi_sta_reply(NL_WFA_CAPI_BSS_MAX_IDLE, info,
 				      NL_WFA_CAPI_RESP_ERR);
-	no_usf_auto_convert =
-		info->attrs[NL_WFA_CAPI_PARAM_BSS_MAX_IDLE_OFFSET] ?
-		nla_get_s32(info->attrs[NL_WFA_CAPI_PARAM_BSS_MAX_IDLE_OFFSET])
-		: 0;
+	no_usf_auto_convert = 0;
+	if (info->attrs[NL_WFA_CAPI_PARAM_BSS_MAX_IDLE_OFFSET])
+		no_usf_auto_convert = nla_get_s32(
+			info->attrs[NL_WFA_CAPI_PARAM_BSS_MAX_IDLE_OFFSET]);
 
 	vif = nrc_nw->vif[vif_id];
 
@@ -1101,11 +1079,11 @@ static int capi_bss_max_idle(struct sk_buff *skb, struct genl_info *info)
 				/* (Default) Convert in USF Format (Value (14bit) * USF(2bit)) and save it */
 				if (no_usf_auto_convert) {
 					i_vif->max_idle_period = max_idle;
-					no_convert_usf = true;
+					nrc_mac_set_no_convert_usf(true);
 				} else {
 					i_vif->max_idle_period =
 						convert_usf(max_idle);
-					no_convert_usf = false;
+					nrc_mac_set_no_convert_usf(false);
 				}
 			}
 		} else {
@@ -1125,80 +1103,7 @@ static int capi_bss_max_idle(struct sk_buff *skb, struct genl_info *info)
 			      vif != NULL ? NL_WFA_CAPI_RESP_NONE :
 					    NL_WFA_CAPI_RESP_ERR);
 }
-#endif /* DEBUG */
-
-#if defined(DEBUG)
-static void generate_mmic_error(void *data, u8 *mac, struct ieee80211_vif *vif)
-{
-	struct capi_data *c = data;
-	struct ieee80211_sta *sta;
-	struct sk_buff *skb;
-	struct ieee80211_rx_status *rx_status;
-	struct ieee80211_hdr *hdr;
-	struct nrc_vif *i_vif;
-	struct nrc *nw;
-	struct ieee80211_chanctx_conf *chan;
-	u64 now = 0, diff = 0;
-
-	i_vif = to_i_vif(vif);
-	nw = i_vif->nw;
-
-	if (vif->type != NL80211_IFTYPE_STATION || !vif->cfg.assoc)
-		return;
-
-	if (c->addr && !ether_addr_equal(c->addr, vif->bss_conf.bssid))
-		return;
-
-	now = ktime_to_us(ktime_get_real());
-
-	rcu_read_lock();
-	sta = ieee80211_find_sta(vif, vif->bss_conf.bssid);
-	if (!sta)
-		goto out;
-
-	skb = dev_alloc_skb(1000);
-	if (!skb)
-		goto out;
-
-	/* Track FRAME SKB allocation (RX path - keepalive) */
-	NRC_SKB_TRACK_ALLOC(nw->hdev, skb, HIF_TYPE_FRAME, true, false);
-
-	hdr = (struct ieee80211_hdr *)skb_put(skb, sizeof(*hdr));
-	skb_put(skb, 500);
-
-	hdr->frame_control =
-		cpu_to_le16(IEEE80211_FTYPE_DATA | IEEE80211_STYPE_DATA |
-			    IEEE80211_FCTL_FROMDS);
-
-	ether_addr_copy(hdr->addr1, mac);
-	ether_addr_copy(hdr->addr2, vif->bss_conf.bssid);
-	ether_addr_copy(hdr->addr3, vif->bss_conf.bssid);
-
-	rx_status = IEEE80211_SKB_RXCB(skb);
-
-	chan = rcu_dereference(vif->bss_conf.chanctx_conf);
-	if (!chan) {
-		/* Track error path SKB free (RX path - keepalive) */
-		NRC_SKB_TRACK_FREE(nw->hdev, skb, HIF_TYPE_FRAME, true, false);
-		goto out;
-	}
-
-	rx_status->freq = chan->def.chan->center_freq;
-	rx_status->band = chan->def.chan->band;
-	rx_status->flag = (RX_FLAG_DECRYPTED | RX_FLAG_MMIC_STRIPPED |
-			   RX_FLAG_MMIC_ERROR);
-
-	ieee80211_rx_irqsafe(nrc_nw->hw, skb);
-
-	c->done = true;
-
-out:
-	rcu_read_unlock();
-	diff = ktime_to_us(ktime_get_real()) - now;
-	if ((!diff) || (diff > NRC_MAC80211_RCU_LOCK_THRESHOLD))
-		DBG_MAC("%s, diff=%lu", __func__, (unsigned long)diff);
-}
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
 /* test_mmic_failure - Trigger MMIC failture event to cfg80211
  *
@@ -1206,32 +1111,36 @@ out:
  * @ SA	: Source Address,  BSSID will be used if SA is omitted.
  * Return: "Ok" if success, "Fail" if failed
  */
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int test_mmic_failure(struct sk_buff *skb, struct genl_info *info)
 {
 	struct capi_data param = {0};
+	bool done;
 
 	if (info->attrs[NL_WFA_CAPI_PARAM_TID])
 		param.tid = nla_get_u8(info->attrs[NL_WFA_CAPI_PARAM_TID]);
 
-	if (info->attrs[NL_WFA_CAPI_PARAM_DESTADDR])
+	if (info->attrs[NL_WFA_CAPI_PARAM_DESTADDR]) {
+		if (nla_len(info->attrs[NL_WFA_CAPI_PARAM_DESTADDR]) <
+		    ETH_ALEN) {
+			ERR("destination address attribute too short");
+			return -EINVAL;
+		}
 		param.addr = nla_data(info->attrs[NL_WFA_CAPI_PARAM_DESTADDR]);
+	}
 
 	DBG_CAPI("%s(%d,%pM)", __func__, param.tid, param.addr);
 
-	ieee80211_iterate_active_interfaces(nrc_nw->hw, 0, generate_mmic_error,
-					    &param);
-
-	if (!param.done)
+	done = nrc_wlan_inject_mmic_failure(nrc_nw, param.addr);
+	if (!done)
 		ERR("WFA_CAPI: failed to generate MMIC failure");
 
 	return capi_sta_reply(NL_TEST_MMIC_FAILURE, info,
-			      param.done ? NL_WFA_CAPI_RESP_NONE :
-					   NL_WFA_CAPI_RESP_ERR);
+			      done ? NL_WFA_CAPI_RESP_NONE : NL_WFA_CAPI_RESP_ERR);
 }
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int nrc_inject_mgmt_frame(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nrc_hif_device *hdev = nrc_nw->hdev;
@@ -1242,10 +1151,10 @@ static int nrc_inject_mgmt_frame(struct sk_buff *skb, struct genl_info *info)
 	/*u8 *pos;*/
 	u8 stype = 0;
 
-	if (!info->attrs[NL_MGMT_FRAME_INJECTION_STYPE])
-		return -EINVAL;
-
-	stype = nla_get_u8(info->attrs[NL_MGMT_FRAME_INJECTION_STYPE]);
+	if (info->attrs[NL_MGMT_FRAME_INJECTION_STYPE])
+		stype = nla_get_u8(info->attrs[NL_MGMT_FRAME_INJECTION_STYPE]);
+	else
+		goto fail_over;
 
 	skb_mgmt = dev_alloc_skb(nrc_nw->hw->extra_tx_headroom + sizeof(*hdr) +
 				 +tailroom);
@@ -1258,7 +1167,8 @@ static int nrc_inject_mgmt_frame(struct sk_buff *skb, struct genl_info *info)
 
 	skb_reserve(skb_mgmt, nrc_nw->hw->extra_tx_headroom);
 
-	hdr = (struct ieee80211_hdr_3addr *)skb_put(skb_mgmt, sizeof(*hdr));
+	/* Zeroed: a stale seq_ctrl fragment number would make mac80211 drop it */
+	hdr = skb_put_zero(skb_mgmt, sizeof(*hdr));
 	hdr->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT | (stype << 4));
 	/* TO DO - consider multiple vifs */
 	ether_addr_copy(hdr->addr1, hdev->mac_addr[0].addr);
@@ -1284,7 +1194,7 @@ static int nrc_inject_mgmt_frame(struct sk_buff *skb, struct genl_info *info)
 	default:
 		goto fail_over;
 	}
-	ieee80211_rx_irqsafe(nrc_nw->hw, skb_mgmt);
+	nrc_mac_rx_deliver(nrc_nw, skb_mgmt);
 	return 0;
 
 fail_over:
@@ -1296,9 +1206,9 @@ fail_over:
 
 	return -EIO;
 }
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int nrc_shell_run_simple(struct sk_buff *skb, struct genl_info *info)
 {
 	char *cmd = NULL;
@@ -1336,11 +1246,11 @@ static int nrc_shell_run_simple(struct sk_buff *skb, struct genl_info *info)
 
 	nrc_hal_ops_wim_skb_add_tlv(wim_skb, WIM_TLV_SHELL_CMD, strlen(cmd) + 1,
 				    cmd);
-	nrc_hal_ops_wim_request(wim_skb, 0, 0, false, NULL);
+	nrc_hal_ops_wim_send(wim_skb, GFP_KERNEL);
 
 	return 0;
 }
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
 enum nrc_shell_run_state { NRC_SHELL_IDLE, NRC_SHELL_RUNNING };
 
@@ -1358,8 +1268,47 @@ static bool nrc_shell_try_acquire(void)
 
 static void nrc_shell_release(void)
 {
-	WARN_ON(atomic_read(&nrc_shell_running_state) != NRC_SHELL_RUNNING);
+	WARN_ON_ONCE(atomic_read(&nrc_shell_running_state) !=
+		     NRC_SHELL_RUNNING);
 	atomic_set(&nrc_shell_running_state, NRC_SHELL_IDLE);
+}
+
+/*
+ * nrc_wim_resp_tlv_copy - copy the first TLV value of a WIM response
+ * @resp: the response SKB (data starts at struct wim)
+ * @dst: destination buffer
+ * @dst_len: bytes available in @dst
+ *
+ * Copies the whole value only when it fits: a TLV header that is missing, a
+ * length that claims more than arrived, or a value longer than @dst_len is
+ * rejected with -EMSGSIZE, counted and logged (rate-limited), and nothing
+ * is copied. Returns the number of bytes copied (0 for an empty value).
+ */
+static ssize_t nrc_wim_resp_tlv_copy(const struct sk_buff *resp, void *dst,
+				     size_t dst_len)
+{
+	const struct wim_tlv *tlv;
+	size_t payload_len;
+
+	/* The TLV header must be inside the response before tlv->l is read */
+	if (resp->len < sizeof(struct wim) + sizeof(struct wim_tlv))
+		goto reject;
+	tlv = (const struct wim_tlv *)(resp->data + sizeof(struct wim));
+	payload_len = resp->len - sizeof(struct wim) - sizeof(struct wim_tlv);
+
+	/* A value that did not fully arrive or does not fit is not truncated */
+	if (tlv->l > payload_len || tlv->l > dst_len)
+		goto reject;
+	memcpy(dst, tlv->v, tlv->l);
+	return tlv->l;
+
+reject:
+	/* Count and report the rejection; the caller treats it as a failure */
+	atomic_inc(&nrc_wlan_wim_tlv_drop);
+	if (net_ratelimit())
+		pr_warn("nrc: WIM response TLV rejected (len %u, cap %zu)\n",
+			resp->len, dst_len);
+	return -EMSGSIZE;
 }
 
 static int nrc_shell_run(struct sk_buff *skb, struct genl_info *info)
@@ -1369,7 +1318,6 @@ static int nrc_shell_run(struct sk_buff *skb, struct genl_info *info)
 	struct sk_buff *msg, *wim_skb, *wim_resp;
 	void *hdr;
 	struct nrc_hif_device *hdev;
-	int err;
 
 	hdev = nrc_hal_core_get_hdev();
 	if (!hdev) {
@@ -1408,20 +1356,23 @@ static int nrc_shell_run(struct sk_buff *skb, struct genl_info *info)
 	}
 
 	if (!cmd) {
-		err = -EINVAL;
-		goto err_out;
+		nlmsg_free(msg);
+		nrc_shell_release();
+		return -EINVAL;
 	}
 
 	if (tlv_len(nla_len(info->attrs[NL_SHELL_RUN_CMD])) > WIM_MAX_SIZE) {
-		err = -EMSGSIZE;
-		goto err_out;
+		nlmsg_free(msg);
+		nrc_shell_release();
+		return -EMSGSIZE;
 	}
 
 	wim_skb = nrc_hal_ops_wim_alloc_skb(WIM_CMD_SHELL, WIM_MAX_SIZE);
 
 	if (!wim_skb) {
-		err = -EINVAL;
-		goto err_out;
+		nlmsg_free(msg);
+		nrc_shell_release();
+		return -EINVAL;
 	}
 
 	nrc_hal_ops_wim_skb_add_tlv(wim_skb, WIM_TLV_SHELL_CMD, strlen(cmd) + 1,
@@ -1435,20 +1386,22 @@ static int nrc_shell_run(struct sk_buff *skb, struct genl_info *info)
 		hdev->params->skip_idle_mode = 0;
 	}
 
-	if (nrc_hal_ops_wim_request(wim_skb, 0, (WIM_RESP_TIMEOUT * 300), false,
-				    &wim_resp))
+	if (nrc_hal_ops_wim_send_sync(wim_skb, (WIM_RESP_TIMEOUT * 300), false,
+				      &wim_resp))
 		wim_resp = NULL;
 
 	if (wim_resp) {
 		struct wim *wim = (struct wim *)wim_resp->data;
 
 		if (wim->cmd == WIM_CMD_SHELL) {
-			struct wim_tlv *tlv = (struct wim_tlv *)(wim + 1);
-			size_t copy_len =
-				min_t(size_t, tlv->l, sizeof(cmd_resp) - 1);
+			ssize_t copy_len = nrc_wim_resp_tlv_copy(
+				wim_resp, cmd_resp, sizeof(cmd_resp) - 1);
 
-			memcpy(cmd_resp, &tlv->v, copy_len);
-			cmd_resp[copy_len] = 0;
+			/* A rejected response is reported as a failure */
+			if (copy_len < 0)
+				strcpy(cmd_resp, "Failed");
+			else
+				cmd_resp[copy_len] = 0;
 			DBG_CAPI("%s[%s]", __func__, cmd_resp);
 		}
 		/* Track WIM response SKB free with parsed cmd/event */
@@ -1464,11 +1417,6 @@ static int nrc_shell_run(struct sk_buff *skb, struct genl_info *info)
 	nrc_shell_release();
 
 	return genlmsg_reply(msg, info);
-
-err_out:
-	nlmsg_free(msg);
-	nrc_shell_release();
-	return err;
 }
 
 static int nrc_shell_run_raw(struct sk_buff *skb, struct genl_info *info)
@@ -1478,7 +1426,6 @@ static int nrc_shell_run_raw(struct sk_buff *skb, struct genl_info *info)
 	struct sk_buff *msg, *wim_skb, *wim_resp;
 	void *hdr;
 	struct nrc_hif_device *hdev;
-	int err;
 
 	hdev = nrc_hal_core_get_hdev();
 	if (!hdev) {
@@ -1516,36 +1463,44 @@ static int nrc_shell_run_raw(struct sk_buff *skb, struct genl_info *info)
 		return genlmsg_reply(msg, info);
 	}
 	if (!cmd) {
-		err = -EINVAL;
-		goto err_out;
+		nlmsg_free(msg);
+		nrc_shell_release();
+		return -EINVAL;
 	}
 
-	if (tlv_len(nla_len(info->attrs[NL_SHELL_RUN_CMD_RAW])) > WIM_MAX_SIZE) {
-		err = -EMSGSIZE;
-		goto err_out;
+	if (tlv_len(nla_len(info->attrs[NL_SHELL_RUN_CMD_RAW])) >
+	    WIM_MAX_SIZE) {
+		nlmsg_free(msg);
+		nrc_shell_release();
+		return -EMSGSIZE;
 	}
 
 	wim_skb = nrc_hal_ops_wim_alloc_skb(WIM_CMD_SHELL_RAW, WIM_MAX_SIZE);
 	if (!wim_skb) {
-		err = -EINVAL;
-		goto err_out;
+		nlmsg_free(msg);
+		nrc_shell_release();
+		return -EINVAL;
 	}
 
 	nrc_hal_ops_wim_skb_add_tlv(wim_skb, WIM_TLV_SHELL_CMD, strlen(cmd) + 1,
 				    cmd);
-	if (nrc_hal_ops_wim_request(wim_skb, 0, (WIM_RESP_TIMEOUT * 300), false,
-				    &wim_resp))
+	if (nrc_hal_ops_wim_send_sync(wim_skb, (WIM_RESP_TIMEOUT * 300), false,
+				      &wim_resp))
 		wim_resp = NULL;
 	if (wim_resp) {
 		struct wim *wim = (struct wim *)wim_resp->data;
 		if (wim->cmd == WIM_CMD_SHELL_RAW) {
-			struct wim_tlv *tlv = (struct wim_tlv *)(wim + 1);
-			size_t copy_len =
-				min_t(size_t, tlv->l, sizeof(cmd_resp) - 1);
+			/* RAW is binary: use the whole buffer, no NUL */
+			ssize_t copy_len = nrc_wim_resp_tlv_copy(
+				wim_resp, cmd_resp, sizeof(cmd_resp));
 
-			memcpy(cmd_resp, &tlv->v, copy_len);
-			nla_put(msg, NL_SHELL_RUN_CMD_RESP_RAW, copy_len,
-				cmd_resp);
+			/* A rejected response is reported as a failure */
+			if (copy_len < 0)
+				nla_put_string(msg, NL_SHELL_RUN_CMD_RESP_RAW,
+					       "Failed");
+			else
+				nla_put(msg, NL_SHELL_RUN_CMD_RESP_RAW,
+					copy_len, cmd_resp);
 		}
 		/* Track WIM response SKB free with parsed cmd/event */
 		NRC_SKB_TRACK_WIM_FREE(hdev, wim_resp, wim->cmd, wim->event,
@@ -1560,14 +1515,8 @@ static int nrc_shell_run_raw(struct sk_buff *skb, struct genl_info *info)
 	nrc_shell_release();
 
 	return genlmsg_reply(msg, info);
-
-err_out:
-	nlmsg_free(msg);
-	nrc_shell_release();
-	return err;
 }
 
-extern bool signal_monitor;
 
 /* cli_app_get_info - api for cli application
  *
@@ -1617,24 +1566,12 @@ static int cli_app_get_info(struct sk_buff *skb, struct genl_info *info)
 		return -EINVAL;
 	}
 
+	/* the statistics are always kept: start and stop only frame a report */
 	if (strcmp(cmd, "show signal -sr -num") == 0) {
-		//start monitoring
-		if (!signal_monitor) {
-			signal_monitor = true;
-			nrc_nw->params->signal_monitor = true;
-			msleep(500);
-		}
-		DBG_CAPI("%s Start Signal Monitor (%d)", __func__,
-			 signal_monitor);
 		total_count = nrc_stats_report_count();
 		scnprintf(cmd_resp, sizeof(cmd_resp), "%d,%d", total_count,
 			  max_number_per_response);
 	} else if (strcmp(cmd, "show signal stop") == 0) {
-		//stop monitoring
-		signal_monitor = false;
-		nrc_nw->params->signal_monitor = false;
-		DBG_CAPI("%s Stop Signal Monitor (%d)", __func__,
-			 signal_monitor);
 		scnprintf(cmd_resp, sizeof(cmd_resp), "okay");
 	} else {
 		str = strrchr(cmd, ' ');
@@ -1755,15 +1692,7 @@ static int cli_app_driver_cmd(struct sk_buff *skb, struct genl_info *info)
 	}
 
 	if (strcmp(argv[0], "set") == 0) {
-		if (argc == 3 &&
-		    strcmp(argv[1], "ignore_listen_interval") == 0) {
-			if (strcmp(argv[2], "on") == 0) {
-				nrc_nw->params->ignore_listen_interval = true;
-			} else if (strcmp(argv[2], "off") == 0) {
-				nrc_nw->params->ignore_listen_interval = false;
-			}
-			snprintf(cmd_resp, sizeof(cmd_resp), "success");
-		} else if (argc == 3 && strcmp(argv[1], "ampdu_mode") == 0) {
+		if (argc == 3 && strcmp(argv[1], "ampdu_mode") == 0) {
 			if (strcmp(argv[2], "disable") == 0) {
 				nrc_nw->params->ampdu_mode = NRC_AMPDU_DISABLE;
 			} else if (strcmp(argv[2], "manual") == 0) {
@@ -1782,19 +1711,36 @@ static int cli_app_driver_cmd(struct sk_buff *skb, struct genl_info *info)
 				nrc_idle_mode_set_state(nrc_nw, true);
 			}
 			snprintf(cmd_resp, sizeof(cmd_resp), "success");
-#ifdef CONFIG_SUPPORT_MESH_ROUTING
+		} else if (argc == 5 && strcmp(argv[1], "bss_max_idle") == 0) {
+			/* set bss_max_idle {vif_id} {1000 TU} {1: no USF convert} */
+			int vif_id, max_idle, no_usf;
+			bool s1g = nrc_mac_is_s1g(nrc_nw->hdev);
+
+			if (kstrtoint(argv[2], 10, &vif_id) < 0 ||
+			    kstrtoint(argv[3], 10, &max_idle) < 0 ||
+			    kstrtoint(argv[4], 10, &no_usf) < 0 || vif_id < 0 ||
+			    vif_id >= NR_NRC_VIF || !nrc_nw->vif[vif_id] ||
+			    no_usf < 0 || no_usf > 1 || max_idle <= 0 ||
+			    max_idle > (s1g ? S1G_UNSCALED_INTERVAL_MAX * 10000 :
+					      __UINT16_MAX__)) {
+				snprintf(cmd_resp, sizeof(cmd_resp), "fail");
+			} else {
+				/* raw value: nrc_mac_sta_state() converts it per STA */
+				to_i_vif(nrc_nw->vif[vif_id])->max_idle_period =
+					max_idle;
+				if (s1g)
+					nrc_mac_set_no_convert_usf(no_usf);
+				snprintf(cmd_resp, sizeof(cmd_resp), "success");
+			}
 		} else if (argc == 3 &&
 			   strcmp(argv[1], "mesh_rssi_threshold") == 0) {
 			int rssi;
-			if (kstrtoint(argv[2], 10, &rssi) < 0) {
+
+			if (kstrtoint(argv[2], 10, &rssi) < 0 ||
+			    nrc_stats_set_mesh_rssi_threshold(rssi) < 0)
 				snprintf(cmd_resp, sizeof(cmd_resp), "fail");
-			}
-			if (nrc_stats_set_mesh_rssi_threshold(rssi) < 0) {
-				snprintf(cmd_resp, sizeof(cmd_resp), "fail");
-			} else {
+			else
 				snprintf(cmd_resp, sizeof(cmd_resp), "success");
-			}
-#endif
 		} else {
 			snprintf(cmd_resp, sizeof(cmd_resp), "fail");
 		}
@@ -1807,13 +1753,14 @@ static int cli_app_driver_cmd(struct sk_buff *skb, struct genl_info *info)
 								  "DISABLE");
 		} else if (strcmp(argv[1], "ps_status") == 0) {
 			snprintf(cmd_resp, sizeof(cmd_resp), "%s",
-				 nrc_ps_get_state_str(nrc_nw));
+				 NRC_PS_STATE_STR(nrc_nw->hdev));
 		} else if (strcmp(argv[1], "scan_status") == 0) {
 			snprintf(cmd_resp, sizeof(cmd_resp), "%s",
 				 nrc_mac_get_scan_status_str(nrc_nw));
 		} else if (strcmp(argv[1], "idle_mode") == 0) {
 			snprintf(cmd_resp, sizeof(cmd_resp), "%s",
-				 nrc_idle_mode_get_state_str(nrc_nw));
+				 nrc_idle_mode_get_state(nrc_nw) ?
+					 "IDLE" : "NO IDLE");
 		} else {
 			snprintf(cmd_resp, sizeof(cmd_resp), "fail");
 		}
@@ -1831,6 +1778,7 @@ static int cli_app_driver_cmd(struct sk_buff *skb, struct genl_info *info)
 
 static int nl_apf_set_enable(struct sk_buff *skb, struct genl_info *info)
 {
+	void *param = NULL;
 	int ret;
 	struct sk_buff *msg;
 	void *hdr;
@@ -1857,13 +1805,17 @@ static int nl_apf_set_enable(struct sk_buff *skb, struct genl_info *info)
 		return -EMSGSIZE;
 	}
 
-	if (!info->attrs[NL_APF_PARAM_ENABLE]) {
-		ERR("missing enable attribute");
+	if (info->attrs[NL_APF_PARAM_ENABLE])
+		param = nla_data(info->attrs[NL_APF_PARAM_ENABLE]);
+
+	if (!param ||
+	    nla_len(info->attrs[NL_APF_PARAM_ENABLE]) < (int)sizeof(int)) {
+		ERR("invalid enable attribute");
 		nlmsg_free(msg);
 		return -EINVAL;
 	}
 
-	enable = nla_get_s32(info->attrs[NL_APF_PARAM_ENABLE]);
+	enable = *(int *)param;
 
 	DBG_CAPI("%s %d", __func__, enable);
 
@@ -1995,14 +1947,15 @@ static int nl_apf_set_filter(struct sk_buff *skb, struct genl_info *info)
 		return -EMSGSIZE;
 	}
 
-	if (!info->attrs[NL_APF_PARAM_FILTER] ||
-	    nla_len(info->attrs[NL_APF_PARAM_FILTER]) !=
-		sizeof(struct apf_filter)) {
-		ERR("invalid filter attribute size");
+	if (info->attrs[NL_APF_PARAM_FILTER])
+		param = nla_data(info->attrs[NL_APF_PARAM_FILTER]);
+
+	if (!param || nla_len(info->attrs[NL_APF_PARAM_FILTER]) <
+			      (int)sizeof(struct apf_filter)) {
+		ERR("filter attribute too short");
 		nlmsg_free(msg);
 		return -EINVAL;
 	}
-	param = nla_data(info->attrs[NL_APF_PARAM_FILTER]);
 
 	filter = kmalloc(sizeof(struct apf_filter), GFP_KERNEL);
 	if (!filter) {
@@ -2013,8 +1966,8 @@ static int nl_apf_set_filter(struct sk_buff *skb, struct genl_info *info)
 	memcpy(filter, param, sizeof(struct apf_filter));
 
 	/* Bound the caller-supplied length/offset to the filter data buffer */
-	if (filter->offset < 0 || filter->offset > MAX_APF_LEN ||
-	    filter->len < 0 || filter->len > MAX_APF_LEN) {
+	if (filter->len < 0 || filter->len > MAX_APF_LEN ||
+	    filter->offset < 0 || filter->offset > MAX_APF_LEN) {
 		ERR("filter offset %d / len %d out of range", filter->offset,
 		    filter->len);
 		kfree(filter);
@@ -2069,14 +2022,15 @@ static int nl_apf_get_filter(struct sk_buff *skb, struct genl_info *info)
 
 	DBG_CAPI("%s", __func__);
 
-	if (!info->attrs[NL_APF_PARAM_FILTER] ||
-	    nla_len(info->attrs[NL_APF_PARAM_FILTER]) !=
-		sizeof(struct apf_filter)) {
-		ERR("invalid filter attribute size");
+	if (info->attrs[NL_APF_PARAM_FILTER])
+		param = nla_data(info->attrs[NL_APF_PARAM_FILTER]);
+
+	if (!param || nla_len(info->attrs[NL_APF_PARAM_FILTER]) <
+			      (int)sizeof(struct apf_filter)) {
+		ERR("filter attribute too short");
 		nlmsg_free(msg);
 		return -EINVAL;
 	}
-	param = nla_data(info->attrs[NL_APF_PARAM_FILTER]);
 
 	filter = kmalloc(sizeof(struct apf_filter), GFP_KERNEL);
 	if (!filter) {
@@ -2088,8 +2042,9 @@ static int nl_apf_get_filter(struct sk_buff *skb, struct genl_info *info)
 
 	/* Bound the caller-supplied length/offset to the filter data buffer */
 	max_len = nrc_apf_get_maxlen(nrc_nw);
-	if (filter->offset < 0 || filter->offset > MAX_APF_LEN ||
-	    filter->len < 0 || filter->len > MAX_APF_LEN || max_len <= 0 ||
+	if (filter->len < 0 || filter->len > MAX_APF_LEN ||
+	    filter->offset < 0 || filter->offset > MAX_APF_LEN ||
+	    max_len <= 0 ||
 	    (u64)filter->offset + (u64)filter->len > (u64)max_len) {
 		ERR("filter offset %d / len %d out of range (max %d)",
 		    filter->offset, filter->len, max_len);
@@ -2114,12 +2069,13 @@ static int nl_apf_get_filter(struct sk_buff *skb, struct genl_info *info)
 	return genlmsg_reply(msg, info);
 }
 
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int nrc_mic_scan(struct sk_buff *skb, struct genl_info *info)
 {
 	struct sk_buff *msg, *wim_skb, *wim_resp;
 	struct wim_channel_1m_param channel = {};
 	struct wim_channel_1m_param resp = {};
+	bool rejected = true;
 	struct nrc_hif_device *hdev;
 	void *hdr;
 	s64 span, count64;
@@ -2142,39 +2098,59 @@ static int nrc_mic_scan(struct sk_buff *skb, struct genl_info *info)
 		nla_get_s32(info->attrs[NL_MIC_SCAN_CHANNEL_START]);
 	channel.channel_end = nla_get_s32(info->attrs[NL_MIC_SCAN_CHANNEL_END]);
 
+	/*
+	 * count scales the WIM timeout below, so bound it before the
+	 * multiplication overflows. Do this before allocating the request
+	 * so a rejected range does not leak the SKB.
+	 */
 	span = (s64)channel.channel_end - channel.channel_start;
-	count64 = span / 10;
-	if (span < 0 ||
-	    count64 > (s64)INT_MAX / ((s64)WIM_RESP_TIMEOUT * 10))
+	count64 = div_s64(span, 10);
+	if (span < 0 || count64 > (s64)INT_MAX / ((s64)WIM_RESP_TIMEOUT * 10)) {
+		ERR("channel range %d-%d out of range", channel.channel_start,
+		    channel.channel_end);
 		return -EINVAL;
+	}
 	count = (int)count64;
 
-	wim_skb = nrc_hal_ops_wim_alloc_skb(
-		WIM_CMD_MIC_SCAN, tlv_len(sizeof(channel)));
+	/*
+	 * The allocation budget excludes the WIM TLV header, so reserve
+	 * tlv_len(). The TLV carries the parameter struct only: struct
+	 * wim_channel_1m is the WIM_DECLARE() wrapper and is four bytes
+	 * larger, so using it as the length read past the local.
+	 */
+	wim_skb = nrc_hal_ops_wim_alloc_skb(WIM_CMD_MIC_SCAN,
+					    tlv_len(sizeof(channel)));
 
 	if (!wim_skb)
 		return -EINVAL;
+	nrc_hal_ops_wim_skb_add_tlv(wim_skb, WIM_TLV_CCA_1M, sizeof(channel),
+				    &channel);
 
-	nrc_hal_ops_wim_skb_add_tlv(wim_skb, WIM_TLV_CCA_1M,
-				    sizeof(channel), &channel);
-
-	if (nrc_hal_ops_wim_request(wim_skb, 0, (WIM_RESP_TIMEOUT * 10 * count),
-				    false, &wim_resp))
+	if (nrc_hal_ops_wim_send_sync(wim_skb, (WIM_RESP_TIMEOUT * 10 * count),
+				      false, &wim_resp))
 		wim_resp = NULL;
 
 	if (wim_resp) {
 		struct wim *wim = (struct wim *)wim_resp->data;
 
 		if (wim->cmd == WIM_CMD_MIC_SCAN) {
-			struct wim_tlv *tlv = (struct wim_tlv *)(wim + 1);
-			size_t copy_len = min_t(size_t, tlv->l, sizeof(resp));
-
-			memcpy(&resp, &tlv->v, copy_len);
+			/* Only a full-size value is a bitmap: a short or
+			 * rejected one is not a "no busy channel" answer */
+			if (nrc_wim_resp_tlv_copy(wim_resp, &resp, sizeof(resp)) ==
+			    (ssize_t)sizeof(resp))
+				rejected = false;
 		}
 		/* Track WIM response SKB free with parsed cmd/event */
 		NRC_SKB_TRACK_WIM_FREE(hdev, wim_resp, wim->cmd, wim->event,
 				       true, false);
 	}
+
+	/* No reply, another command's reply or a short value is an error,
+	 * not the zero bitmap that resp starts as */
+	if (!wim_resp)
+		return -ETIMEDOUT;
+	if (rejected)
+		return -EMSGSIZE;
 
 	msg = genlmsg_new(NLMSG_DEFAULT_SIZE - GENL_HDRLEN, GFP_KERNEL);
 	if (!msg)
@@ -2191,36 +2167,37 @@ static int nrc_mic_scan(struct sk_buff *skb, struct genl_info *info)
 
 	return genlmsg_reply(msg, info);
 }
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
 /* Shortest legal 802.11 frame (ACK/CTS): frame control + duration + RA */
 #define NRC_MIN_80211_FRAME_LEN 10
 
-#if defined(DEBUG)
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
 static int nrc_inject_frame(struct sk_buff *skb, struct genl_info *info)
 {
 	struct sk_buff *buffer;
-	struct nlattr *attr = info->attrs[NL_FRAME_INJECTION_BUFFER];
 	uint8_t *frame;
-	int length;
+	int length, frame_len;
 
 	/* The frame buffer attribute is required */
-	if (!attr) {
+	if (!info->attrs[NL_FRAME_INJECTION_BUFFER]) {
 		ERR("missing frame buffer attribute");
 		return -EINVAL;
 	}
 
-	length = nla_len(attr);
+	length = nla_len(info->attrs[NL_FRAME_INJECTION_BUFFER]);
+	frame_len = length - 1;
 
 	/*
-	 * Bound the injected frame by both the shortest legal 802.11 frame
-	 * and the maximum frame size: the lower bound avoids a short read of
-	 * the frame control field, the upper bound avoids an unbounded
-	 * caller-driven allocation.
+	 * The payload carries a trailing NUL, so the injected frame is
+	 * length - 1 bytes. Bound it by both the shortest legal 802.11 frame
+	 * and the maximum frame size: the lower bound avoids a skb_put()
+	 * underflow and a short read of the frame control field, the upper
+	 * bound avoids an unbounded caller-driven allocation.
 	 */
-	if (length < NRC_MIN_80211_FRAME_LEN ||
-	    length > IEEE80211_MAX_FRAME_LEN) {
-		ERR("invalid injected frame length %d", length);
+	if (frame_len < NRC_MIN_80211_FRAME_LEN ||
+	    frame_len > IEEE80211_MAX_FRAME_LEN) {
+		ERR("invalid injected frame length %d", frame_len);
 		return -EINVAL;
 	}
 
@@ -2232,60 +2209,60 @@ static int nrc_inject_frame(struct sk_buff *skb, struct genl_info *info)
 	/* Track FRAME SKB allocation (TX path) */
 	NRC_SKB_TRACK_ALLOC(nrc_nw->hdev, buffer, HIF_TYPE_FRAME, false, false);
 	skb_reserve(buffer, nrc_nw->hw->extra_tx_headroom);
-
-	frame = skb_put(buffer, length);
-	/* Injected frame data is binary; copy it with a bounded memcpy. */
-	nla_memcpy(frame, attr, length);
+	frame = skb_put(buffer, frame_len);
+	/*
+	 * Injected frame data is binary; use a bounded memcpy sized by the
+	 * destination rather than a NUL-string copy driven by the source.
+	 */
+	nla_memcpy(frame, info->attrs[NL_FRAME_INJECTION_BUFFER], frame_len);
 
 	nrc_hal_ops_xmit_injected_frame(NULL, NULL, buffer);
 
 	return 0;
 }
-#endif /* DEBUG */
+#endif /* CONFIG_NRC7394_DEBUG */
 
 static int nrc_set_ie(struct sk_buff *skb, struct genl_info *info)
 {
 	struct sk_buff *wim_skb;
-	struct wim_set_ie_param ie = {};
+	struct wim_set_ie_param ie = {0};
 	struct nlattr *data_attr;
-	int data_len;
 
 	/* All attributes are required; reject the request if any is missing */
-	data_attr = info->attrs[NL_SET_IE_DATA];
 	if (!info->attrs[NL_SET_IE_EID] || !info->attrs[NL_SET_IE_LENGTH] ||
-	    !data_attr) {
+	    !info->attrs[NL_SET_IE_DATA]) {
 		ERR("missing required attribute");
 		return -EINVAL;
 	}
 
+	data_attr = info->attrs[NL_SET_IE_DATA];
 	ie.eid = nla_get_u16(info->attrs[NL_SET_IE_EID]);
 	ie.length = nla_get_u8(info->attrs[NL_SET_IE_LENGTH]);
-	data_len = nla_len(data_attr);
 
 	/*
-	 * Reject a caller-supplied length that would overflow the buffer, and
-	 * an attribute larger than the destination as malformed; the one
-	 * extra byte is the trailing NUL the existing senders append to a
-	 * full-size IE.
+	 * An IE payload is binary and may contain NUL bytes, so copy by the
+	 * caller-supplied length instead of as a string. Reject an attribute
+	 * larger than the destination as malformed; the one extra byte is the
+	 * trailing NUL the existing senders append to a full-size IE.
 	 */
-	if (ie.length > INFO_ELEMENT_MAX_LENGTH ||
-	    (int)ie.length > data_len ||
-	    data_len > (int)sizeof(ie.data) + 1) {
+	if ((int)ie.length > nla_len(data_attr) ||
+	    nla_len(data_attr) > (int)sizeof(ie.data) + 1) {
 		ERR("IE length %u / attribute %d out of range", ie.length,
-		    data_len);
+		    nla_len(data_attr));
 		return -EINVAL;
 	}
 
-	wim_skb = nrc_hal_ops_wim_alloc_skb(WIM_CMD_SET_IE,
-					    tlv_len(sizeof(struct wim_set_ie_param)));
+	nla_memcpy(ie.data, data_attr, ie.length);
+
+	wim_skb = nrc_hal_ops_wim_alloc_skb(
+		WIM_CMD_SET_IE, tlv_len(sizeof(struct wim_set_ie_param)));
 
 	if (!wim_skb)
 		return -EINVAL;
 
-	nla_memcpy(ie.data, data_attr, ie.length);
 	nrc_hal_ops_wim_skb_add_tlv(wim_skb, WIM_TLV_IE_PARAM,
 				    sizeof(struct wim_set_ie_param), &ie);
-	nrc_hal_ops_wim_request(wim_skb, 0, 0, false, NULL);
+	nrc_hal_ops_wim_send(wim_skb, GFP_KERNEL);
 
 	return 0;
 }
@@ -2293,26 +2270,27 @@ static int nrc_set_ie(struct sk_buff *skb, struct genl_info *info)
 static int nrc_set_sae(struct sk_buff *skb, struct genl_info *info)
 {
 	struct sk_buff *wim_skb;
-	struct wim_set_sae_param sae = {};
+	struct wim_set_sae_param sae = {0};
 	struct nlattr *data_attr;
 
 	/* All attributes are required; reject the request if any is missing */
-	data_attr = info->attrs[NL_SET_SAE_DATA];
-	if (!info->attrs[NL_SET_SAE_EID] ||
-	    !info->attrs[NL_SET_SAE_LENGTH] || !data_attr) {
+	if (!info->attrs[NL_SET_SAE_EID] || !info->attrs[NL_SET_SAE_LENGTH] ||
+	    !info->attrs[NL_SET_SAE_DATA]) {
 		ERR("missing required attribute");
 		return -EINVAL;
 	}
 
+	data_attr = info->attrs[NL_SET_SAE_DATA];
 	sae.eid = nla_get_u16(info->attrs[NL_SET_SAE_EID]);
 	sae.length = nla_get_u16(info->attrs[NL_SET_SAE_LENGTH]);
 
 	/*
-	 * Reject a caller-supplied length that would overflow the buffer, and
-	 * an attribute larger than the destination as malformed; the one
+	 * SAE commit/confirm payloads are binary and routinely contain NUL
+	 * bytes, so copy by the caller-supplied length instead of as a string.
+	 * Reject an attribute larger than the destination as malformed; the one
 	 * extra byte is the trailing NUL the existing senders append.
 	 */
-	if (sae.length > SET_SAE_MAX_LENGTH ||
+	if (sae.length > sizeof(sae.data) ||
 	    (int)sae.length > nla_len(data_attr) ||
 	    nla_len(data_attr) > (int)sizeof(sae.data) + 1) {
 		ERR("SAE length %u / attribute %d out of range", sae.length,
@@ -2320,17 +2298,17 @@ static int nrc_set_sae(struct sk_buff *skb, struct genl_info *info)
 		return -EINVAL;
 	}
 
-	wim_skb = nrc_hal_ops_wim_alloc_skb(WIM_CMD_SET_SAE,
-					    tlv_len(sizeof(struct wim_set_sae_param)));
+	nla_memcpy(sae.data, data_attr, sae.length);
+
+	wim_skb = nrc_hal_ops_wim_alloc_skb(
+		WIM_CMD_SET_SAE, tlv_len(sizeof(struct wim_set_sae_param)));
 
 	if (!wim_skb)
 		return -EINVAL;
 
-	nla_memcpy(sae.data, data_attr, sae.length);
-
 	nrc_hal_ops_wim_skb_add_tlv(wim_skb, WIM_TLV_SAE_PARAM,
 				    sizeof(struct wim_set_sae_param), &sae);
-	nrc_hal_ops_wim_request(wim_skb, 0, 0, false, NULL);
+	nrc_hal_ops_wim_send(wim_skb, GFP_KERNEL);
 
 	return 0;
 }
@@ -2358,193 +2336,59 @@ static int nrc_auto_ba_toggle(struct sk_buff *skb, struct genl_info *info)
 	return 0;
 }
 
+/*
+ * Every operation needs CAP_NET_ADMIN and validates against nl_umac_policy;
+ * extra designated initializers may follow.
+ */
+#define NRC_NL_OP(_cmd, _doit, ...)                                         \
+	{ .cmd = (_cmd), .doit = (_doit), .flags = GENL_ADMIN_PERM,        \
+	  .policy = nl_umac_policy, __VA_ARGS__ }
+#define NRC_NL_OP_NOSTRICT(_cmd, _doit)                                     \
+	{ .cmd = (_cmd), .doit = (_doit), .flags = GENL_ADMIN_PERM,        \
+	  .policy = nl_umac_policy,                       \
+	  .validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP }
+
 static const struct genl_ops nl_umac_nl_ops[] = {
-#if defined(DEBUG)
-	{
-		.cmd = NL_WFA_CAPI_STA_GET_INFO,
-		.doit = capi_sta_get_info,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-#endif /* DEBUG */
-#if defined(DEBUG)
-	{
-		.cmd = NL_WFA_CAPI_STA_SET_11N,
-		.doit = capi_sta_set_11n,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-#endif /* DEBUG */
-	{
-		.cmd = NL_WFA_CAPI_SEND_ADDBA,
-		.doit = capi_sta_send_addba,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
-	},
-	{
-		.cmd = NL_WFA_CAPI_SEND_DELBA,
-		.doit = capi_sta_send_delba,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
-	},
-#if defined(DEBUG)
-	{
-		.cmd = NL_WFA_CAPI_BSS_MAX_IDLE,
-		.doit = capi_bss_max_idle,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-#endif /* DEBUG */
-#if defined(DEBUG)
-	{
-		.cmd = NL_WFA_CAPI_BSS_MAX_IDLE_OFFSET,
-		.doit = capi_bss_max_idle_offset,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-#endif /* DEBUG */
-#if defined(DEBUG)
-	{
-		.cmd = NL_TEST_MMIC_FAILURE,
-		.doit = test_mmic_failure,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-#endif /* DEBUG */
-	{
-		.cmd = NL_SHELL_RUN,
-		.doit = nrc_shell_run,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-#if defined(DEBUG)
-	{
-		.cmd = NL_SHELL_RUN_SIMPLE,
-		.doit = nrc_shell_run_simple,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-#endif /* DEBUG */
-#if defined(DEBUG)
-	{
-		.cmd = NL_MGMT_FRAME_INJECTION,
-		.doit = nrc_inject_mgmt_frame,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-#endif /* DEBUG */
-#if defined(DEBUG)
-	{
-		.cmd = NL_HALOW_SET_DUT,
-		.doit = halow_set_dut,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-#endif /* DEBUG */
-	{
-		.cmd = NL_CLI_APP_GET_INFO,
-		.doit = cli_app_get_info,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-		.internal_flags = NRC_FLAG_NO_NEED_PS,
-	},
-	{
-		.cmd = NL_CLI_APP_DRIVER,
-		.doit = cli_app_driver_cmd,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-		.internal_flags = NRC_FLAG_NO_NEED_PS,
-	},
-	{
-		.cmd = NL_APF_SET_ENABLE,
-		.doit = nl_apf_set_enable,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-	{
-		.cmd = NL_APF_GET_ENABLE,
-		.doit = nl_apf_get_enable,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-	{
-		.cmd = NL_APF_GET_CAPABILITIES,
-		.doit = nl_apf_get_cap,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-	{
-		.cmd = NL_APF_SET_PACKET_FILTER,
-		.doit = nl_apf_set_filter,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-	{
-		.cmd = NL_APF_GET_PACKET_FILTER,
-		.doit = nl_apf_get_filter,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-#if defined(DEBUG)
-	{
-		.cmd = NL_MIC_SCAN,
-		.doit = nrc_mic_scan,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-#endif /* DEBUG */
-#if defined(DEBUG)
-	{
-		.cmd = NL_FRAME_INJECTION,
-		.doit = nrc_inject_frame,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-#endif /* DEBUG */
-	{
-		.cmd = NL_SET_IE,
-		.doit = nrc_set_ie,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-	{
-		.cmd = NL_SET_SAE_DATA,
-		.doit = nrc_set_sae,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-	{
-		.cmd = NL_SHELL_RUN_RAW,
-		.doit = nrc_shell_run_raw,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-	{
-		.cmd = NL_AUTO_BA_TOGGLE,
-		.doit = nrc_auto_ba_toggle,
-		.flags = GENL_ADMIN_PERM,
-		.policy = nl_umac_policy,
-	},
-};
-
-static int nl_umac_notify(struct notifier_block *nb, unsigned long state,
-			  void *notifier)
-{
-	if (state != NETLINK_URELEASE)
-		return NOTIFY_DONE;
-	return NOTIFY_DONE;
-}
-
-static struct notifier_block nl_umac_netlink_notifier = {
-	.notifier_call = nl_umac_notify,
+	NRC_NL_OP_NOSTRICT(NL_WFA_CAPI_SEND_ADDBA, capi_sta_send_addba),
+	NRC_NL_OP_NOSTRICT(NL_WFA_CAPI_SEND_DELBA, capi_sta_send_delba),
+	NRC_NL_OP(NL_SHELL_RUN, nrc_shell_run),
+	NRC_NL_OP(NL_CLI_APP_GET_INFO, cli_app_get_info,
+		  .internal_flags = NRC_FLAG_NO_NEED_PS),
+	NRC_NL_OP(NL_CLI_APP_DRIVER, cli_app_driver_cmd,
+		  .internal_flags = NRC_FLAG_NO_NEED_PS),
+	NRC_NL_OP(NL_APF_SET_ENABLE, nl_apf_set_enable),
+	NRC_NL_OP(NL_APF_GET_ENABLE, nl_apf_get_enable),
+	NRC_NL_OP(NL_APF_GET_CAPABILITIES, nl_apf_get_cap),
+	NRC_NL_OP(NL_APF_SET_PACKET_FILTER, nl_apf_set_filter),
+	NRC_NL_OP(NL_APF_GET_PACKET_FILTER, nl_apf_get_filter),
+	NRC_NL_OP(NL_SET_IE, nrc_set_ie),
+	NRC_NL_OP(NL_SET_SAE_DATA, nrc_set_sae),
+	NRC_NL_OP(NL_SHELL_RUN_RAW, nrc_shell_run_raw),
+	NRC_NL_OP(NL_AUTO_BA_TOGGLE, nrc_auto_ba_toggle),
+#if IS_ENABLED(CONFIG_NRC7394_DEBUG)
+	/* debug and certification test only */
+	NRC_NL_OP(NL_WFA_CAPI_STA_GET_INFO, capi_sta_get_info),
+	NRC_NL_OP(NL_WFA_CAPI_STA_SET_11N, capi_sta_set_11n),
+	NRC_NL_OP(NL_WFA_CAPI_BSS_MAX_IDLE, capi_bss_max_idle),
+	NRC_NL_OP(NL_WFA_CAPI_BSS_MAX_IDLE_OFFSET, capi_bss_max_idle_offset),
+	NRC_NL_OP(NL_TEST_MMIC_FAILURE, test_mmic_failure),
+	NRC_NL_OP(NL_SHELL_RUN_SIMPLE, nrc_shell_run_simple),
+	NRC_NL_OP(NL_MGMT_FRAME_INJECTION, nrc_inject_mgmt_frame),
+	NRC_NL_OP(NL_HALOW_SET_DUT, halow_set_dut),
+	NRC_NL_OP(NL_MIC_SCAN, nrc_mic_scan),
+	NRC_NL_OP(NL_FRAME_INJECTION, nrc_inject_frame),
+#endif /* CONFIG_NRC7394_DEBUG */
 };
 
 int nrc_netlink_init(struct nrc *nw)
 {
 	int rc = 0;
 
+	/*
+	 * Publish nw before the family is registered. Once registration
+	 * returns, a request can arrive immediately and the handlers
+	 * dereference nrc_nw.
+	 */
 	nrc_nw = nw;
 
 	nrc_nl_fam.ops = nl_umac_nl_ops;
@@ -2554,16 +2398,7 @@ int nrc_netlink_init(struct nrc *nw)
 	if (rc) {
 		ERR("genl_register_family() is failed (%d).", rc);
 		nrc_nw = NULL;
-		return -EINVAL;
-	}
-
-	rc = netlink_register_notifier(&nl_umac_netlink_notifier);
-
-	if (rc) {
-		ERR("netlink_register_notifier() is failed (%d).", rc);
-		genl_unregister_family(&nrc_nl_fam);
-		nrc_nw = NULL;
-		return -EINVAL;
+		return rc;
 	}
 
 	return 0;
@@ -2571,7 +2406,6 @@ int nrc_netlink_init(struct nrc *nw)
 
 void nrc_netlink_exit(void)
 {
-	netlink_unregister_notifier(&nl_umac_netlink_notifier);
 	genl_unregister_family(&nrc_nl_fam);
 	nrc_nw = NULL;
 }
