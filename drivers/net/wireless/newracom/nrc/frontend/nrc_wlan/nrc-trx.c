@@ -309,6 +309,7 @@ void nrc_mac_tx_process(struct ieee80211_hw *hw,
 	/* Set BA Session */
 	if (tx.nw->params->ampdu_mode == NRC_AMPDU_AUTO) {
 		if (ieee80211_is_data_qos(mh->frame_control) &&
+		    !ieee80211_is_qos_nullfunc(mh->frame_control) &&
 		    !is_multicast_ether_addr(mh->addr1) &&
 		    !is_eapol(tx.skb, tx.nw)) {
 			setup_ba_session(tx.nw, tx.vif, tx.skb);
